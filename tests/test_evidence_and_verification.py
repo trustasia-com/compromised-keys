@@ -630,6 +630,7 @@ def test_conditional_http_304_skips_reparse(tmp_path):
 
 def test_prepare_and_restore_release_succeeds_from_wal_database(tmp_path):
     from compromised_keys.release_assets import prepare_release, restore_release
+    from compromised_keys.release_publish import stage_release, verify_assets
 
     db_path = tmp_path / "wal_source.db"
     dm = DataManager(str(db_path))
@@ -656,6 +657,9 @@ def test_prepare_and_restore_release_succeeds_from_wal_database(tmp_path):
 
     release_dir = tmp_path / "release"
     prepare_release(db_path, export_dir, release_dir, report)
+    verify_assets(release_dir)
+    staged_tag = stage_release(release_dir, tmp_path / "retained", "a" * 40, "example/keys")
+    assert staged_tag == version
     restored = tmp_path / "restored.db"
     restore_release(release_dir, restored)
     with sqlite3.connect(restored) as conn:

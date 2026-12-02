@@ -1,5 +1,6 @@
 """Build and verify reproducible data-release assets."""
 
+import contextlib
 import gzip
 import hashlib
 import json
@@ -211,7 +212,7 @@ def check_database(path: Path, *, manifest_tables: Optional[Dict] = None) -> Dic
 
     try:
         uri = path.resolve().as_uri() + "?mode=ro"
-        with sqlite3.connect(uri, uri=True) as conn:
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as conn:
             integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
             if integrity != "ok":
                 raise ReleaseAssetError(f"SQLite integrity check failed: {integrity}")
@@ -278,7 +279,10 @@ def create_snapshot(source: Path, destination: Path) -> Dict:
     temporary = destination.with_name(f".{destination.name}.tmp")
     temporary.unlink(missing_ok=True)
     try:
-        with sqlite3.connect(source) as source_conn, sqlite3.connect(temporary) as destination_conn:
+        with (
+            contextlib.closing(sqlite3.connect(source, timeout=30.0)) as source_conn,
+            contextlib.closing(sqlite3.connect(temporary, timeout=30.0)) as destination_conn,
+        ):
             source_conn.backup(destination_conn)
         result = check_database(temporary)
         os.replace(temporary, destination)
@@ -300,7 +304,8 @@ def compress_zstd(source: Path, destination: Path) -> None:
 
 def _sanitize_release_snapshot(path: Path) -> Dict:
     """Keep download checkpoints, but omit private CRL failure diagnostics."""
-    with sqlite3.connect(path) as conn:
+    with contextlib.closing(sqlite3.connect(path, timeout=30.0)) as conn:
+        conn.execute("PRAGMA busy_timeout = 30000")
         tables = {
             row[0]
             for row in conn.execute(
@@ -331,6 +336,7 @@ def _sanitize_release_snapshot(path: Path) -> Dict:
         conn.commit()
         # Ensure rollback journal mode and reclaim free pages so removed diagnostics
         # never survive in the public snapshot file.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.execute("PRAGMA journal_mode = DELETE")
         conn.execute("VACUUM")
     return check_database(path)
@@ -350,7 +356,7 @@ def _public_report(value):
 
 
 def _verify_release_run(snapshot: Path, metadata: Dict, report: Dict, export_dir: Path) -> None:
-    with sqlite3.connect(snapshot) as conn:
+    with contextlib.closing(sqlite3.connect(snapshot, timeout=30.0)) as conn:
         latest = conn.execute(
             "SELECT run_id FROM sync_runs ORDER BY started_at DESC, rowid DESC LIMIT 1"
         ).fetchone()

@@ -626,3 +626,40 @@ def test_conditional_http_304_skips_reparse(tmp_path):
     assert second is not None and second[1] is False
     assert sent_headers[1]["If-None-Match"] == '"v1"'
     assert sent_headers[1]["If-Modified-Since"] == "Mon, 01 Dec 2026 00:00:00 GMT"
+
+
+def test_prepare_and_restore_release_succeeds_from_wal_database(tmp_path):
+    from compromised_keys.release_assets import prepare_release, restore_release
+
+    db_path = tmp_path / "wal_source.db"
+    dm = DataManager(str(db_path))
+    dm.enable_wal()
+    dm.save_revoked_certs(
+        [{"serial_number": "01", "issuer": "CN=WAL Test", "revocation_date": "2026-12-01"}]
+    )
+
+    export_dir = tmp_path / "exports"
+    export_dir.mkdir()
+    version = Exporter(str(export_dir)).export_all(dm.iter_all_compromised_keys())
+    stats = dm.get_db_stats()
+    (export_dir / "db_stats.json").write_text(json.dumps(stats), encoding="utf-8")
+    (export_dir / "misses_report.json").write_text("{}\n", encoding="utf-8")
+    report = {
+        "run_id": "wal-run-1",
+        "release": {"status": "ready"},
+        "database": stats,
+        "database_before": stats,
+        "stages": {"export": {"status": "ok", "version": version}},
+    }
+    dm.start_sync_run("wal-run-1")
+    dm.finish_sync_run("wal-run-1", "ready", report)
+
+    release_dir = tmp_path / "release"
+    prepare_release(db_path, export_dir, release_dir, report)
+    restored = tmp_path / "restored.db"
+    restore_release(release_dir, restored)
+    with sqlite3.connect(restored) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        count = conn.execute("SELECT count(*) FROM revoked_certs").fetchone()[0]
+    assert mode.lower() == "delete"
+    assert count == 1

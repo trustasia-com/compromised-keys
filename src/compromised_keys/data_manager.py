@@ -35,13 +35,23 @@ def _retry_delay_hours(attempts: int, *, age_days: Optional[float] = None) -> in
     return 24 * 30
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """SQLite connection that commits/rolls back AND closes when used as a context manager."""
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
 class DataManager:
     def __init__(self, db_path: str = ""):
         self.db_path = db_path or config.DB_PATH
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.db_path)
+        return sqlite3.connect(self.db_path, factory=_ClosingConnection, timeout=30.0)
 
     def enable_wal(self) -> None:
         """Enable WAL mode for faster batched writes during sync runs."""

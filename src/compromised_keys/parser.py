@@ -1,10 +1,14 @@
 import csv
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+
+from compromised_keys.ca_store import CATrustStore, extract_crl_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,15 @@ def _cell(value) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+def _bool_int(value) -> Optional[int]:
+    text = _cell(value).casefold()
+    if text == "true":
+        return 1
+    if text == "false":
+        return 0
+    return None
 
 
 def is_tls_capable_intermediate(row) -> bool:
@@ -72,7 +85,30 @@ def _row_crl_groups(row) -> List[Dict]:
     return groups
 
 
+def _summarize_root_store_status(row) -> str:
+    parts = []
+    for store, col in (
+        ("Mozilla", "Mozilla Status"),
+        ("Chrome", "Chrome Status"),
+        ("Apple", "Apple Status"),
+        ("Microsoft", "Microsoft Status"),
+    ):
+        val = _cell(row.get(col))
+        if val:
+            parts.append(f"{store}:{val}")
+    return ";".join(parts)
+
+
 class CCADBParser:
+    @staticmethod
+    def load_all_rows(csv_path: str) -> List[Dict[str, str]]:
+        """Load all flattened rows from a cached CCADB snapshot CSV."""
+        try:
+            with open(csv_path, newline="", encoding="utf-8-sig") as stream:
+                return list(csv.DictReader(stream))
+        except (OSError, csv.Error, UnicodeError) as error:
+            raise ValueError(f"Could not parse CCADB CSV: {error}") from error
+
     @staticmethod
     def load_intermediate_scope(csv_path: str) -> CCADBScope:
         """Parse and validate the CCADB intermediate certificate scope once."""
@@ -100,6 +136,10 @@ class CCADBParser:
                         "sha256_fp": _cell(row.get("SHA-256 Fingerprint")),
                         "ca_owner": _cell(row.get("CA Owner")),
                         "certificate_name": _cell(row.get("Certificate Name")),
+                        "smime_capable": _bool_int(row.get("SMIME Capable")),
+                        "code_signing_capable": _bool_int(row.get("Code Signing Capable")),
+                        "technically_constrained": _bool_int(row.get("Technically Constrained")),
+                        "root_store_status": _summarize_root_store_status(row),
                     }
                     for group in _row_crl_groups(row):
                         urls = group["urls"]
@@ -137,44 +177,96 @@ class CCADBParser:
         )
 
 
+def load_crl_bytes(data: bytes) -> tuple[x509.CertificateRevocationList, bytes]:
+    """Parse DER or PEM CRL bytes and return (crl_obj, canonical_der_bytes)."""
+    try:
+        crl = x509.load_der_x509_crl(data)
+        der_bytes = data
+    except ValueError:
+        crl = x509.load_pem_x509_crl(data)
+        der_bytes = crl.public_bytes(serialization.Encoding.DER)
+    return crl, der_bytes
+
+
 class CRLParser:
+    @staticmethod
+    def parse_and_verify(
+        crl_path: str,
+        ca_store: Optional[CATrustStore] = None,
+        *,
+        expected_ca_sha256: str = "",
+        url: str = "",
+    ) -> Dict:
+        """Single-pass CRL parse, optional cryptographic signature check, and extraction."""
+        with open(crl_path, "rb") as f:
+            raw_data = f.read()
+
+        crl, der_bytes = load_crl_bytes(raw_data)
+        der_sha256 = hashlib.sha256(der_bytes).hexdigest()
+        meta = extract_crl_metadata(crl)
+        issuer = meta["issuer"] or ""
+        aki_hex = meta["aki"]
+
+        verification = None
+        if ca_store is not None and len(ca_store) > 0:
+            verification = ca_store.verify_crl(crl, expected_ca_sha256=expected_ca_sha256)
+
+        revoked_info = []
+        # Skip extracting entries if cryptographic signature verification explicitly failed.
+        if (
+            verification is None
+            or verification.verified
+            or verification.status == "unverified_no_issuer_cert"
+        ):
+            for revoked_cert in crl:
+                try:
+                    reason = revoked_cert.extensions.get_extension_for_class(
+                        x509.CRLReason
+                    ).value.reason
+                except x509.ExtensionNotFound:
+                    continue
+
+                if reason == x509.ReasonFlags.key_compromise:
+                    revoked_info.append(
+                        {
+                            "serial_number": format(revoked_cert.serial_number, "x").lower(),
+                            "issuer": issuer,
+                            "revocation_date": revoked_cert.revocation_date_utc.isoformat(),
+                            "authority_key_identifier": aki_hex,
+                            "aki_source": "crl" if aki_hex else None,
+                        }
+                    )
+
+        evidence = {
+            "crl_sha256": der_sha256,
+            "url": url,
+            "issuer": issuer,
+            "aki": aki_hex,
+            "this_update": meta["this_update"],
+            "next_update": meta["next_update"],
+            "crl_number": meta["crl_number"],
+            "size_bytes": len(der_bytes),
+            "verification_status": verification.status if verification else "unverified",
+            "verified": verification.verified if verification else False,
+            "ca_cert_sha256": verification.ca_cert_sha256 if verification else None,
+            "chain_trusted": verification.chain_trusted if verification else None,
+        }
+        logger.debug(
+            "Parsed %d keyCompromise entries from %s (status=%s)",
+            len(revoked_info),
+            crl_path,
+            evidence["verification_status"],
+        )
+        return {
+            "revoked_certs": revoked_info,
+            "crl_sha256": der_sha256,
+            "evidence": evidence,
+            "raw_sha256": hashlib.sha256(raw_data).hexdigest(),
+        }
+
     @staticmethod
     def get_revoked_serials(crl_path: str) -> List[Dict]:
         """Parse CRL file and extract key compromise (reasonCode: 1) entries."""
-        revoked_info = []
-        with open(crl_path, "rb") as f:
-            crl_data = f.read()
-
-        crl = x509.load_der_x509_crl(crl_data)
-        issuer = crl.issuer.rfc4514_string()
-        try:
-            aki_value = crl.extensions.get_extension_for_class(
-                x509.AuthorityKeyIdentifier
-            ).value.key_identifier
-        except x509.ExtensionNotFound:
-            aki_value = None
-
-        aki_hex = aki_value.hex() if aki_value else None
-
-        for revoked_cert in crl:
-            reason = None
-            try:
-                reason = revoked_cert.extensions.get_extension_for_class(
-                    x509.CRLReason
-                ).value.reason
-            except x509.ExtensionNotFound:
-                continue
-
-            if reason == x509.ReasonFlags.key_compromise:
-                revoked_info.append(
-                    {
-                        "serial_number": format(revoked_cert.serial_number, "x").lower(),
-                        "issuer": issuer,
-                        "revocation_date": revoked_cert.revocation_date_utc.isoformat(),
-                        "authority_key_identifier": aki_hex,
-                        "aki_source": "crl" if aki_hex else None,
-                    }
-                )
-
-        logger.info(f"Parsed {len(revoked_info)} key compromised SNs from {crl_path}")
-        return revoked_info
+        result = CRLParser.parse_and_verify(crl_path)
+        logger.info("Parsed %d key compromised SNs from %s", len(result["revoked_certs"]), crl_path)
+        return result["revoked_certs"]

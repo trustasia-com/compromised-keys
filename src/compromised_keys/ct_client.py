@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives import hashes
 from compromised_keys import config
 from compromised_keys.crypto_utils import (
     classify_validated_type,
-    extract_cert_key_info,
+    extract_cert_key_details,
     get_cert_validity,
     is_precertificate,
     normalize_issuer,
@@ -137,6 +137,7 @@ class SearchAPICTProvider(BaseCTProvider):
         max_retries: int = 0,
         timeout_seconds: int = 0,
         full_history: bool = False,
+        ca_store=None,
     ):
         self.server_host = server_host or config.CT_SERVER_HOST
         if not self.server_host:
@@ -149,6 +150,7 @@ class SearchAPICTProvider(BaseCTProvider):
         if min(self.batch_size, self.max_retries, self.timeout_seconds) < 1:
             raise ValueError("CT batch size, retries, and timeout must be positive")
         self.full_history = full_history
+        self.ca_store = ca_store
 
     def _payload(
         self, aki_hex: str, records: List[Tuple[Dict, str]], *, wide: bool = False
@@ -253,7 +255,17 @@ class SearchAPICTProvider(BaseCTProvider):
         except x509.ExtensionNotFound:
             return identity, LookupOutcome.IDENTITY_MISMATCH, None
 
-        spki_hex, key_hash, algorithm, key_size = extract_cert_key_info(cert)
+        cert_sig_verified = None
+        if self.ca_store is not None and len(self.ca_store):
+            sig_ok, _ca_fp = self.ca_store.verify_leaf_certificate(cert)
+            if sig_ok is False:
+                return identity, LookupOutcome.IDENTITY_MISMATCH, None
+            if sig_ok is True:
+                cert_sig_verified = True
+
+        spki_hex, key_hash, spki_sha256, algorithm, key_size, ec_curve = extract_cert_key_details(
+            cert
+        )
         if not key_hash:
             return identity, LookupOutcome.UNSUPPORTED_KEY, None
         not_before, not_after = get_cert_validity(cert)
@@ -266,6 +278,8 @@ class SearchAPICTProvider(BaseCTProvider):
                 "issuername": cert.issuer.rfc4514_string(),
                 "publickey": spki_hex,
                 "key_hash": key_hash,
+                "spki_sha256": spki_sha256,
+                "ec_curve": ec_curve,
                 "key_algorithm": algorithm,
                 "key_size": key_size,
                 "notbefore": not_before,
@@ -273,6 +287,7 @@ class SearchAPICTProvider(BaseCTProvider):
                 "cert_sha256": cert.fingerprint(hashes.SHA256()).hex(),
                 "is_precert": is_precertificate(cert),
                 "validated_type": classify_validated_type(cert),
+                "cert_sig_verified": cert_sig_verified,
             },
         )
 
@@ -349,10 +364,7 @@ class SearchAPICTProvider(BaseCTProvider):
                         body = await response.json()
                         if not isinstance(body, dict) or "results" not in body:
                             raise ValueError("CT response must contain results")
-                        if body["results"] is None:
-                            items = []
-                        else:
-                            items = body.get("results") if isinstance(body, dict) else None
+                        items = [] if body["results"] is None else body["results"]
                         if not isinstance(items, list):
                             raise ValueError("CT response results must be a list or null")
 
@@ -573,11 +585,11 @@ class DisabledCTProvider(BaseCTProvider):
 
 
 class CTClient:
-    def __init__(self, provider: BaseCTProvider = None, full_history: bool = False):
+    def __init__(self, provider: BaseCTProvider = None, full_history: bool = False, ca_store=None):
         if provider:
             self.provider = provider
         elif config.CT_SERVER_HOST:
-            self.provider = SearchAPICTProvider(full_history=full_history)
+            self.provider = SearchAPICTProvider(full_history=full_history, ca_store=ca_store)
         else:
             self.provider = DisabledCTProvider()
 

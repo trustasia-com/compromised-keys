@@ -44,12 +44,23 @@ answers. This restriction does not apply to the operator-configured CT endpoint.
 Dedicated runners must still enforce outbound firewall restrictions, have no unrelated
 credentials, and never run untrusted PR code. Use separate writable caches per dataset.
 
-CRLs are structurally parsed but their signatures and complete certificate chains are
-**not verified** against an authenticated CA certificate. AKI/serial matching is an
-identity consistency check, not cryptographic proof of authenticity. In particular,
-HTTP CRLs can be modified in transit. Treat the dataset as a risk signal, not sole
-evidence for an automatic industry-wide blocking decision. Independent signature and
-issuer verification remains necessary for that use case.
+Starting with Schema v4, newly retrieved CRLs are cryptographically verified against
+CCADB CA certificates (`ca_certificates`, checking signature, subject/AKI consistency,
+and `cRLSign` KeyUsage), and newly recovered leaf certificates are checked with
+`verify_directly_issued_by` against matching CCADB CA certificates. Records carry
+explicit verification status (`crl_verification_status` and `cert_sig_verified`):
+
+- `verified_ccadb_ca` / `verified_delegated_signer`: CRL signature verified against a
+  CCADB CA certificate; corresponding signed CRL DER is captured in `crl_evidence`.
+- `legacy_unverified`: historical pre-v4 records retained for continuity whose original
+  CRL has not yet been re-verified from live CRLs. Running `backfill-evidence --live-crls`
+  automatically upgrades all still-listed historical records to `verified_ccadb_ca`.
+
+An exact dataset match establishes inclusion of a CA `keyCompromise` revocation claim
+(and cryptographic authenticity when `crl_verification_status` is verified and
+`cert_sig_verified = 1`), rather than independent proof that the private key was exposed.
+Treat the dataset as a risk signal; production blocking policies should gate on verified
+records and retain independent controls.
 
 `compromised-keys` is one security signal, not a complete key-compromise oracle.
 

@@ -1,10 +1,15 @@
 """
-Shared cryptographic utilities for key hash computation.
+Shared cryptographic utilities for key hash computation and signature checks.
 
-Key hash format follows dwk_blocklists (github.com/CVE-2008-0166/dwk_blocklists):
-  - RSA: SHA-256 of modulus bytes (big-endian, no leading zeros)
-  - EC:  SHA-256 of X-coordinate bytes (big-endian, no leading zeros)
-  - Output: lowercase hex, 64 characters
+Dual fingerprint model:
+1. Legacy / dwk_blocklists `key_hash` (github.com/CVE-2008-0166/dwk_blocklists):
+   - RSA: SHA-256 of modulus bytes (big-endian, no leading zeros)
+   - EC:  SHA-256 of X-coordinate bytes (big-endian, no leading zeros)
+   - Ed25519 / Ed448: SHA-256 of DER SubjectPublicKeyInfo (standard SPKI hash)
+   - Output: lowercase hex, 64 characters
+2. Standard `spki_sha256` (RFC 7469 / Boulder BlockedKeys compatible):
+   - All algorithms: SHA-256 of raw DER-encoded SubjectPublicKeyInfo bytes
+   - Domain-separated by ASN.1 AlgorithmIdentifier (algorithm + curve + parameters)
 """
 
 import hashlib
@@ -15,8 +20,9 @@ from functools import lru_cache
 from typing import Optional, Tuple
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
 from cryptography.x509.oid import ExtensionOID, NameOID
 
 logger = logging.getLogger(__name__)
@@ -98,8 +104,20 @@ def certificate_matches_record(cert: x509.Certificate, record: dict) -> bool:
         return False
 
 
+def compute_spki_sha256(spki_der: bytes) -> str:
+    """Compute standard RFC 7469 / Boulder-compatible SHA-256 of DER SPKI."""
+    return hashlib.sha256(spki_der).hexdigest()
+
+
+def extract_ec_curve(pub) -> Optional[str]:
+    """Return canonical curve name for EC public keys, otherwise None."""
+    if isinstance(pub, ec.EllipticCurvePublicKey):
+        return pub.curve.name
+    return None
+
+
 def compute_key_hash_from_public_key(pub) -> Tuple[str, str, int]:
-    """Compute key hash from a public key object.
+    """Compute project key_hash from a public key object.
 
     Returns (key_hash, algorithm, key_size).
     """
@@ -111,7 +129,62 @@ def compute_key_hash_from_public_key(pub) -> Tuple[str, str, int]:
         x_bytes = _int_to_bytes_unsigned(pub.public_numbers().x)
         key_hash = hashlib.sha256(x_bytes).hexdigest()
         return key_hash, "EC", pub.key_size
+    elif isinstance(pub, ed25519.Ed25519PublicKey):
+        spki = pub.public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return compute_spki_sha256(spki), "Ed25519", 256
+    elif isinstance(pub, ed448.Ed448PublicKey):
+        spki = pub.public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return compute_spki_sha256(spki), "Ed448", 456
     return "", "", 0
+
+
+def compute_spki_sha256_from_public_key(pub) -> str:
+    """Serialize public key as DER SPKI and return lowercase SHA-256 hex."""
+    spki = pub.public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return compute_spki_sha256(spki)
+
+
+def extract_spki_metadata_from_hex(spki_hex: str) -> Tuple[Optional[str], Optional[str]]:
+    """Derive (spki_sha256, ec_curve) offline from a stored DER SPKI hex string."""
+    if not spki_hex:
+        return None, None
+    try:
+        spki_der = bytes.fromhex(spki_hex)
+    except ValueError:
+        return None, None
+    spki_sha256 = compute_spki_sha256(spki_der)
+    ec_curve = None
+    try:
+        pub = serialization.load_der_public_key(spki_der)
+        ec_curve = extract_ec_curve(pub)
+    except (ValueError, TypeError):
+        pass
+    return spki_sha256, ec_curve
+
+
+def extract_cert_key_details(
+    cert: x509.Certificate,
+) -> Tuple[str, str, str, str, int, Optional[str]]:
+    """Extract SPKI hex, key_hash, spki_sha256, algorithm, key_size, and ec_curve."""
+    pub = cert.public_key()
+    spki = pub.public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    spki_hex = spki.hex()
+    spki_sha256 = compute_spki_sha256(spki)
+    key_hash, alg, size = compute_key_hash_from_public_key(pub)
+    ec_curve = extract_ec_curve(pub)
+    return spki_hex, key_hash, spki_sha256, alg, size, ec_curve
 
 
 def extract_cert_key_info(cert: x509.Certificate) -> Tuple[str, str, str, int]:
@@ -119,14 +192,17 @@ def extract_cert_key_info(cert: x509.Certificate) -> Tuple[str, str, str, int]:
 
     Returns (spki_hex, key_hash, algorithm, key_size).
     """
-    pub = cert.public_key()
-    spki = pub.public_bytes(
-        encoding=serialization.Encoding.DER,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    spki_hex = spki.hex()
-    key_hash, alg, size = compute_key_hash_from_public_key(pub)
+    spki_hex, key_hash, _spki_sha256, alg, size, _ec_curve = extract_cert_key_details(cert)
     return spki_hex, key_hash, alg, size
+
+
+def verify_certificate_issued_by(cert: x509.Certificate, ca_cert: x509.Certificate) -> bool:
+    """Cryptographically verify that `cert` was directly signed by `ca_cert`."""
+    try:
+        cert.verify_directly_issued_by(ca_cert)
+        return True
+    except (ValueError, TypeError, InvalidSignature):
+        return False
 
 
 def classify_validated_type(cert: x509.Certificate) -> Optional[str]:

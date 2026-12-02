@@ -13,7 +13,7 @@ from compromised_keys import config
 from compromised_keys.crypto_utils import (
     certificate_matches_record,
     classify_validated_type,
-    extract_cert_key_info,
+    extract_cert_key_details,
     get_cert_validity,
     is_precertificate,
     normalize_issuer,
@@ -41,12 +41,16 @@ def _query_budget() -> int:
     return config.CRTSH_MAX_SECONDS
 
 
-def _build_cert_info(cert_obj) -> Dict:
-    spki_hex, key_hash, algorithm, key_size = extract_cert_key_info(cert_obj)
+def _build_cert_info(cert_obj, *, cert_sig_verified: Optional[bool] = None) -> Dict:
+    spki_hex, key_hash, spki_sha256, algorithm, key_size, ec_curve = extract_cert_key_details(
+        cert_obj
+    )
     not_before, not_after = get_cert_validity(cert_obj)
     return {
         "publickey": spki_hex,
         "key_hash": key_hash,
+        "spki_sha256": spki_sha256,
+        "ec_curve": ec_curve,
         "key_algorithm": algorithm,
         "key_size": key_size,
         "is_precert": is_precertificate(cert_obj),
@@ -54,6 +58,7 @@ def _build_cert_info(cert_obj) -> Dict:
         "notbefore": not_before,
         "notafter": not_after,
         "cert_sha256": cert_obj.fingerprint(hashes.SHA256()).hex(),
+        "cert_sig_verified": cert_sig_verified,
     }
 
 
@@ -80,10 +85,11 @@ class CrtShPostgresProvider:
 
     source = "crtsh_postgres"
 
-    def __init__(self, dsn: str = "", pg_batch_size: int = 0):
+    def __init__(self, dsn: str = "", pg_batch_size: int = 0, ca_store=None):
         self.dsn = dsn or config.CRTSH_PG_DSN
         self.pg_batch_size = pg_batch_size or config.CRTSH_PG_BATCH_SIZE
         self._deadline = float("inf")
+        self.ca_store = ca_store
 
     def _remaining(self) -> float:
         remaining = self._deadline - time.monotonic()
@@ -179,7 +185,9 @@ class CrtShPostgresProvider:
         return results
 
     @staticmethod
-    def _match_records(records: List[Dict], pg_results: Dict) -> List[LookupRecordResult]:
+    def _match_records(
+        records: List[Dict], pg_results: Dict, ca_store=None
+    ) -> List[LookupRecordResult]:
         results = []
         for record in records:
             serial = record["serial_number"].lower().lstrip("0") or "0"
@@ -199,7 +207,15 @@ class CrtShPostgresProvider:
                 if not certificate_matches_record(cert, record):
                     identity_mismatch_seen = True
                     continue
-                info = _build_cert_info(cert)
+                cert_sig_verified = None
+                if ca_store is not None and len(ca_store):
+                    sig_ok, _ca_fp = ca_store.verify_leaf_certificate(cert)
+                    if sig_ok is False:
+                        identity_mismatch_seen = True
+                        continue
+                    if sig_ok is True:
+                        cert_sig_verified = True
+                info = _build_cert_info(cert, cert_sig_verified=cert_sig_verified)
                 if not info["key_hash"]:
                     unsupported_seen = True
                     continue
@@ -309,7 +325,12 @@ class CrtShPostgresProvider:
                         error_class=type(last_error).__name__ if last_error else "PostgresError",
                     )
                 else:
-                    batch_results = self._match_records(current, pg_results)
+                    if self.ca_store is not None and len(self.ca_store):
+                        batch_results = self._match_records(
+                            current, pg_results, ca_store=self.ca_store
+                        )
+                    else:
+                        batch_results = self._match_records(current, pg_results)
                 if data_manager is not None:
                     counts = data_manager.record_lookup_results(self.source, batch_results)
                     for name, count in counts.items():
@@ -338,8 +359,9 @@ class CrtShHttpProvider:
 
     source = "crtsh_http"
 
-    def __init__(self, concurrency: int = 0):
+    def __init__(self, concurrency: int = 0, ca_store=None):
         self.concurrency = concurrency or config.CRTSH_HTTP_CONCURRENCY
+        self.ca_store = ca_store
 
     async def _get(
         self,
@@ -480,7 +502,17 @@ class CrtShHttpProvider:
                 if not certificate_matches_record(cert, record):
                     last_error_result = LookupRecordResult(record, LookupOutcome.IDENTITY_MISMATCH)
                     continue
-                info = _build_cert_info(cert)
+                cert_sig_verified = None
+                if self.ca_store is not None and len(self.ca_store):
+                    sig_ok, _ca_fp = self.ca_store.verify_leaf_certificate(cert)
+                    if sig_ok is False:
+                        last_error_result = LookupRecordResult(
+                            record, LookupOutcome.IDENTITY_MISMATCH
+                        )
+                        continue
+                    if sig_ok is True:
+                        cert_sig_verified = True
+                info = _build_cert_info(cert, cert_sig_verified=cert_sig_verified)
                 if not info["key_hash"]:
                     last_error_result = LookupRecordResult(record, LookupOutcome.UNSUPPORTED_KEY)
                     continue
@@ -544,11 +576,20 @@ class CrtShHttpProvider:
 
 
 class CrtShSupplementer:
-    def __init__(self, mode: str = "", db_path: str = ""):
+    def __init__(self, mode: str = "", db_path: str = "", ca_store=None):
         self.mode = mode or config.CRTSH_MODE
         self.data_manager = DataManager(db_path=db_path)
         self.exporter = Exporter()
-        self.provider = CrtShPostgresProvider() if self.mode == "postgres" else CrtShHttpProvider()
+        if ca_store is None:
+            from compromised_keys.ca_store import CATrustStore
+
+            ca_store = CATrustStore.from_database(self.data_manager)
+        self.ca_store = ca_store
+        self.provider = (
+            CrtShPostgresProvider(ca_store=self.ca_store)
+            if self.mode == "postgres"
+            else CrtShHttpProvider(ca_store=self.ca_store)
+        )
 
     @property
     def source(self) -> str:

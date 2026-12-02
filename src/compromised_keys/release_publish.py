@@ -24,6 +24,8 @@ ASSETS = {
     MANIFEST_FILENAME,
     "compromised_keys.csv.gz",
     "compromised_keys.bf",
+    "compromised_key_hashes.bin.zst",
+    "compromised_spki_sha256.bin.zst",
     "metadata.json",
     "misses_report.json",
     "db_stats.json",
@@ -96,6 +98,9 @@ def release_notes(tag: str, commit: str, assets: Path) -> str:
         ("Records with public keys / 已取得公钥的记录", "total_with_public_key"),
         ("Missing public key or hash / 缺失公钥或指纹", "missing_public_key"),
         ("Unique public keys / 去重公钥", "unique_public_keys"),
+        ("CRL signature verified / CRL 验签记录", "crl_verified"),
+        ("Leaf cert signature verified / 叶子证书验签记录", "cert_sig_verified"),
+        ("Signed CRL evidence archived / 已留存签名 CRL 证据", "crl_evidence_count"),
         ("Cleaned records / 已清理记录", "cleaned"),
         ("Active exclusions / 生效的排除规则", "active_exclusions"),
     ]
@@ -351,14 +356,20 @@ def publish_bundle(root: Path, tag: str, repository: str):
     notes = release_notes(tag, commit, bundle / "assets")
     publisher = GitHubPublisher(repository)
     publisher.publish(tag, commit, bundle / "assets", checksums, notes)
-    latest = publisher.release("data-latest")
-    latest_version = re.search(
-        r"\bdata-v\d{4}\.\d{2}\.\d{2}\.\d{4}\b", (latest or {}).get("body") or ""
-    )
-    if latest_version and latest_version[0] > tag:
-        print("A newer data-latest is already published; leaving it unchanged.", flush=True)
-    else:
-        publisher.publish("data-latest", commit, bundle / "assets", checksums, notes)
+    skip_latest_alias = os.environ.get("RELEASE_SKIP_LATEST_ALIAS", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if not skip_latest_alias:
+        latest = publisher.release("data-latest")
+        latest_version = re.search(
+            r"\bdata-v\d{4}\.\d{2}\.\d{2}\.\d{4}\b", (latest or {}).get("body") or ""
+        )
+        if latest_version and latest_version[0] > tag:
+            print("A newer data-latest is already published; leaving it unchanged.", flush=True)
+        else:
+            publisher.publish("data-latest", commit, bundle / "assets", checksums, notes)
     (bundle / "published").touch()
 
 

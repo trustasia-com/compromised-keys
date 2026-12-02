@@ -7,12 +7,16 @@ import os
 import shutil
 import sqlite3
 import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, Optional
 
+from compromised_keys.atomic_io import sha256_file, utcnow_iso_z
 from compromised_keys.data_manager import SCHEMA_VERSION, DataManager
-from compromised_keys.exporter import Exporter
+from compromised_keys.exporter import (
+    KEY_HASHES_BIN_FILENAME,
+    SPKI_HASHES_BIN_FILENAME,
+    Exporter,
+)
 
 DATABASE_FILENAME = "compromised_keys.db.zst"
 MANIFEST_FILENAME = "db-manifest.json"
@@ -24,10 +28,14 @@ REQUIRED_TABLES = (
     "sync_runs",
     "source_runs",
     "crl_status",
+    "ca_certificates",
+    "crl_evidence",
 )
 REQUIRED_EXPORTS = (
     "compromised_keys.csv",
     "compromised_keys.bf",
+    KEY_HASHES_BIN_FILENAME,
+    SPKI_HASHES_BIN_FILENAME,
     "metadata.json",
     "misses_report.json",
     "db_stats.json",
@@ -52,6 +60,19 @@ REQUIRED_COLUMNS = {
         "public_key_obtained_at",
         "cleaned_at",
         "cleanup_reason",
+        "spki_sha256",
+        "ec_curve",
+        "first_observed_at",
+        "last_observed_at",
+        "first_revocation_date",
+        "evidence_crl_sha256",
+        "evidence_crl_url",
+        "evidence_crl_this_update",
+        "evidence_crl_number",
+        "evidence_ca_cert_sha256",
+        "evidence_observed_at",
+        "crl_verification_status",
+        "cert_sig_verified",
     },
     "lookup_state": {
         "serial_number",
@@ -90,6 +111,60 @@ REQUIRED_COLUMNS = {
         "ca_owner",
         "certificate_name",
         "sha256_fp",
+        "etag",
+        "last_modified",
+        "last_verified_status",
+        "last_ca_cert_sha256",
+        "last_this_update",
+        "smime_capable",
+        "code_signing_capable",
+        "technically_constrained",
+        "root_store_status",
+    },
+    "ca_certificates": {
+        "sha256_fp",
+        "ccadb_record_id",
+        "ca_owner",
+        "certificate_name",
+        "record_type",
+        "subject_dn",
+        "normalized_subject",
+        "ski",
+        "aki",
+        "parent_sha256_fp",
+        "tls_capable",
+        "smime_capable",
+        "code_signing_capable",
+        "technically_constrained",
+        "mozilla_status",
+        "chrome_status",
+        "apple_status",
+        "microsoft_status",
+        "revocation_status",
+        "not_before",
+        "not_after",
+        "chain_trusted",
+        "cert_der",
+    },
+    "crl_evidence": {
+        "crl_sha256",
+        "url",
+        "issuer",
+        "aki",
+        "this_update",
+        "next_update",
+        "crl_number",
+        "ca_cert_sha256",
+        "verification_status",
+        "chain_trusted",
+        "fetched_at",
+        "size_bytes",
+        "key_compromise_count",
+        "new_records_count",
+        "backfilled_records_count",
+        "archive_bundle",
+        "archive_uri",
+        "archived_at",
     },
     "sync_runs": {
         "run_id",
@@ -107,6 +182,8 @@ REQUIRED_PRIMARY_KEYS = {
     "lookup_state": ["serial_number", "issuer", "source"],
     "record_exclusions": ["serial_number", "issuer"],
     "crl_status": ["url"],
+    "ca_certificates": ["sha256_fp"],
+    "crl_evidence": ["crl_sha256"],
     "sync_runs": ["run_id"],
     "source_runs": ["run_id", "source"],
 }
@@ -114,10 +191,6 @@ REQUIRED_PRIMARY_KEYS = {
 
 class ReleaseAssetError(RuntimeError):
     """Raised when a release snapshot cannot be created or trusted."""
-
-
-def _utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _zstandard():
@@ -128,14 +201,6 @@ def _zstandard():
             "Zstandard support is required; install compromised-keys[release]"
         ) from error
     return zstandard
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def check_database(path: Path, *, manifest_tables: Optional[Dict] = None) -> Dict:
@@ -264,7 +329,9 @@ def _sanitize_release_snapshot(path: Path) -> Dict:
                         (json.dumps(value, sort_keys=True), *row[:-1]),
                     )
         conn.commit()
-        # Removed diagnostic text must not survive in free pages of the public file.
+        # Ensure rollback journal mode and reclaim free pages so removed diagnostics
+        # never survive in the public snapshot file.
+        conn.execute("PRAGMA journal_mode = DELETE")
         conn.execute("VACUUM")
     return check_database(path)
 
@@ -308,13 +375,16 @@ def _verify_release_run(snapshot: Path, metadata: Dict, report: Dict, export_dir
         raise ReleaseAssetError("Database changed after synchronization; run sync again")
     if json.loads((export_dir / "db_stats.json").read_text()) != stats:
         raise ReleaseAssetError("Database statistics do not match the snapshot")
-    # Equal counts alone cannot detect edits or swapped exports. Reproduce both data files.
+    # Equal counts alone cannot detect edits or swapped exports. Reproduce all data files via stream.
     with tempfile.TemporaryDirectory(prefix="verify-exports-", dir=snapshot.parent) as directory:
         verifier = Exporter(directory)
-        records = dm.get_all_compromised_keys()
-        verifier.export_to_csv(records)
-        verifier.generate_bloom_filter(records)
-        for filename in ("compromised_keys.csv", "compromised_keys.bf"):
+        verifier.export_stream_artifacts(dm.iter_all_compromised_keys())
+        for filename in (
+            "compromised_keys.csv",
+            "compromised_keys.bf",
+            KEY_HASHES_BIN_FILENAME,
+            SPKI_HASHES_BIN_FILENAME,
+        ):
             if sha256_file(Path(directory) / filename) != sha256_file(export_dir / filename):
                 raise ReleaseAssetError(f"Export does not match database contents: {filename}")
 
@@ -394,7 +464,12 @@ def prepare_release(
 
     try:
         metadata = json.loads((export_dir / "metadata.json").read_text(encoding="utf-8"))
-        expected_files = {"csv": "compromised_keys.csv", "bloom_filter": "compromised_keys.bf"}
+        expected_files = {
+            "csv": "compromised_keys.csv",
+            "bloom_filter": "compromised_keys.bf",
+            "key_hashes_bin": KEY_HASHES_BIN_FILENAME,
+            "spki_hashes_bin": SPKI_HASHES_BIN_FILENAME,
+        }
         if set(metadata["files"]) != set(expected_files):
             raise ReleaseAssetError("Invalid export file manifest")
         for kind, filename in expected_files.items():
@@ -418,8 +493,13 @@ def prepare_release(
         compressed = temporary / DATABASE_FILENAME
         compress_zstd(snapshot, compressed)
 
+        compressed_in_release = {
+            "compromised_keys.csv",
+            KEY_HASHES_BIN_FILENAME,
+            SPKI_HASHES_BIN_FILENAME,
+        }
         for filename in REQUIRED_EXPORTS:
-            if filename != "compromised_keys.csv":
+            if filename not in compressed_in_release:
                 shutil.copy2(export_dir / filename, temporary / filename)
 
         csv_source = export_dir / "compromised_keys.csv"
@@ -446,11 +526,28 @@ def prepare_release(
                 "size_bytes": csv_source.stat().st_size,
             },
         }
+        for kind, raw_name in (
+            ("key_hashes_bin", KEY_HASHES_BIN_FILENAME),
+            ("spki_hashes_bin", SPKI_HASHES_BIN_FILENAME),
+        ):
+            bin_source = export_dir / raw_name
+            bin_asset = temporary / f"{raw_name}.zst"
+            compress_zstd(bin_source, bin_asset)
+            metadata["files"][kind] = {
+                "filename": bin_asset.name,
+                "compression": "zstd",
+                "sha256": sha256_file(bin_asset),
+                "size_bytes": bin_asset.stat().st_size,
+                "uncompressed": {
+                    **metadata["files"][kind],
+                    "size_bytes": bin_source.stat().st_size,
+                },
+            }
         _write_json(temporary / "metadata.json", metadata)
 
         manifest = {
             "schema_version": f"{SCHEMA_VERSION}.0",
-            "generated_at": _utcnow(),
+            "generated_at": utcnow_iso_z(),
             "database": {
                 "filename": DATABASE_FILENAME,
                 "sha256": sha256_file(snapshot),

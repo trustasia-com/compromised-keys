@@ -71,10 +71,15 @@ def test_export_produces_consistent_csv_bloom_and_manifest(exporter, compromised
         manifest = json.load(stream)
     assert manifest["version"] == version
     assert manifest["total_keys"] == len(rows)
-    assert manifest["schema_version"] == "3.0"
+    assert manifest["schema_version"] == "4.0"
     assert manifest["updated_at"].endswith("Z")
     datetime.fromisoformat(manifest["updated_at"].replace("Z", "+00:00"))
-    for kind, path in (("csv", exporter.csv_path), ("bloom_filter", exporter.bf_path)):
+    for kind, path in (
+        ("csv", exporter.csv_path),
+        ("bloom_filter", exporter.bf_path),
+        ("key_hashes_bin", exporter.key_hashes_bin_path),
+        ("spki_hashes_bin", exporter.spki_hashes_bin_path),
+    ):
         with open(path, "rb") as stream:
             assert manifest["files"][kind]["sha256"] == hashlib.sha256(stream.read()).hexdigest()
 
@@ -89,6 +94,8 @@ def test_custom_directory_contains_all_outputs(tmp_path, monkeypatch):
     assert {path.name for path in custom.iterdir()} == {
         "compromised_keys.csv",
         "compromised_keys.bf",
+        "compromised_key_hashes.bin",
+        "compromised_spki_sha256.bin",
         "metadata.json",
     }
     assert not default.exists()

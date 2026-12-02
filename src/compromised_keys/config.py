@@ -17,24 +17,41 @@ DB_PATH = os.environ.get("COMPROMISED_KEYS_DB", "compromised_keys.db")
 # Output directories
 DATA_DIR = os.environ.get("COMPROMISED_KEYS_DATA_DIR", "data/latest")
 CACHE_DIR = os.environ.get("COMPROMISED_KEYS_CACHE_DIR", "cache")
+EVIDENCE_DIR = os.environ.get("COMPROMISED_KEYS_EVIDENCE_DIR", "evidence")
 
 # CCADB AllCertificateRecords REST API
 CCADB_API_URL = os.environ.get(
     "CCADB_API_URL",
     "https://ccadb.my.site.com/services/apexrest/v1/allcertificaterecords",
 )
+CCADB_PEM_URL_TEMPLATE = os.environ.get(
+    "CCADB_PEM_URL_TEMPLATE",
+    "https://ccadb.my.salesforce-sites.com/ccadb/AllCertificatePEMsCSVFormat?NotBeforeDecade={decade}",
+)
 CCADB_API_START_DECADE = int(os.environ.get("CCADB_API_START_DECADE", "1990"))
 CCADB_API_END_DECADE = int(os.environ.get("CCADB_API_END_DECADE", "2100"))
 CCADB_CACHE_TTL_HOURS = int(os.environ.get("CCADB_CACHE_TTL_HOURS", "24"))
+CCADB_PEM_CACHE_TTL_HOURS = int(os.environ.get("CCADB_PEM_CACHE_TTL_HOURS", "168"))
 CCADB_MAX_ATTEMPTS = int(os.environ.get("CCADB_MAX_ATTEMPTS", "6"))
 CCADB_RETRY_DELAY_SECONDS = int(os.environ.get("CCADB_RETRY_DELAY_SECONDS", "60"))
 CCADB_RETRY_MAX_DELAY_SECONDS = int(os.environ.get("CCADB_RETRY_MAX_DELAY_SECONDS", "300"))
 
-# Download settings
+# Download & verification settings
 CRL_DOWNLOAD_CONCURRENCY = int(os.environ.get("CRL_DOWNLOAD_CONCURRENCY", "50"))
 CRL_MAX_RETRIES = int(os.environ.get("CRL_MAX_RETRIES", "3"))
 CRL_MAX_BYTES = int(os.environ.get("CRL_MAX_BYTES", str(128 * 1024 * 1024)))
 CRL_PARSE_WORKERS = int(os.environ.get("CRL_PARSE_WORKERS", str(min(4, os.cpu_count() or 1))))
+CRL_VERIFY_SIGNATURES = os.environ.get("COMPROMISED_KEYS_VERIFY_CRL", "true").lower() not in {
+    "0",
+    "false",
+    "no",
+}
+
+# Evidence archival settings
+EVIDENCE_ARCHIVE_MAX_BYTES = int(
+    os.environ.get("EVIDENCE_ARCHIVE_MAX_BYTES", str(2 * 1024 * 1024 * 1024))
+)
+IA_ITEM_PREFIX = os.environ.get("IA_ITEM_PREFIX", "trustasia-compromised-keys-evidence")
 
 # CT query settings
 CT_BATCH_SIZE = int(os.environ.get("CT_BATCH_SIZE", "1000"))

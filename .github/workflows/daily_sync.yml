@@ -15,6 +15,11 @@ on:
         required: false
         default: ""
         type: string
+      backfill_evidence:
+        description: Re-verify all live CCADB CRLs to backfill historical cryptographic evidence
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: daily-data-sync
@@ -89,12 +94,16 @@ jobs:
             fi
           fi
           AVAILABLE_KB=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 {print $4}')
-          if [ "${AVAILABLE_KB:-0}" -lt 5242880 ]; then
-            echo "::error::At least 5 GiB of free runner disk is required."
+          if [ "${AVAILABLE_KB:-0}" -lt 15728640 ]; then
+            echo "::error::At least 15 GiB of free runner disk is required."
             exit 1
           fi
           echo "Runner free space: $((AVAILABLE_KB / 1024)) MiB"
           echo "COMPROMISED_KEYS_CACHE_DIR=$RUNNER_TOOL_CACHE/compromised-keys-crl-cache" >> "$GITHUB_ENV"
+          EVIDENCE_DIR="$RUNNER_TOOL_CACHE/compromised-keys-evidence"
+          mkdir -p "$EVIDENCE_DIR"
+          chmod 700 "$EVIDENCE_DIR"
+          echo "COMPROMISED_KEYS_EVIDENCE_DIR=$EVIDENCE_DIR" >> "$GITHUB_ENV"
           REPORT_DIR="$RUNNER_TOOL_CACHE/compromised-keys-reports/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$REPORT_DIR"
           chmod 700 "$REPORT_DIR"
@@ -132,12 +141,16 @@ jobs:
               echo "::error::Bootstrap cannot replace existing runner history."
               exit 1
             fi
-            # Preserve committed increments from runs whose publication failed.
+            # Preserve committed increments from runs whose publication failed,
+            # and apply lossless schema migration (e.g. v3 -> v4) before verification.
             python - <<'PY'
           import os
           from pathlib import Path
+          from compromised_keys.data_manager import DataManager
           from compromised_keys.release_assets import check_database
-          check_database(Path(os.environ["COMPROMISED_KEYS_DB"]))
+          db_path = os.environ["COMPROMISED_KEYS_DB"]
+          DataManager(db_path)
+          check_database(Path(db_path))
           PY
           elif gh release view data-latest >/dev/null 2>&1; then
             if [ "${BOOTSTRAP_REQUESTED:-false}" = "true" ]; then
@@ -177,6 +190,13 @@ jobs:
 
         timeout-minutes: 45
 
+      - name: Backfill historical cryptographic evidence (optional)
+        if: inputs.publish_tag == '' && inputs.backfill_evidence == true
+        run: |
+          compromised-keys backfill-evidence --live-crls \
+            > "$REPORT_DIR/backfill_evidence.json"
+        timeout-minutes: 180
+
       - name: Run complete synchronization
         if: inputs.publish_tag == ''
         id: sync
@@ -194,6 +214,14 @@ jobs:
             --report "$REPORT_DIR/sync_report.json" \
             > "$REPORT_DIR/sync.log" 2>&1
         timeout-minutes: 240
+
+      - name: Pack verified CRL evidence bundles (non-blocking)
+        if: inputs.publish_tag == '' && steps.sync.outcome == 'success'
+        continue-on-error: true
+        run: |
+          compromised-keys pack-evidence --remove-staged \
+            > "$REPORT_DIR/pack_evidence.json"
+        timeout-minutes: 30
 
       - name: Retain private CRL failure report
         if: ${{ !cancelled() && (steps.sync.outcome == 'success' || steps.sync.outcome == 'failure') }}

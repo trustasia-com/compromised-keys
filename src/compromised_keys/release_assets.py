@@ -277,20 +277,24 @@ def create_snapshot(source: Path, destination: Path) -> Dict:
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(f".{destination.name}.tmp")
-    temporary.unlink(missing_ok=True)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(str(temporary) + suffix).unlink(missing_ok=True)
     try:
         with (
             contextlib.closing(sqlite3.connect(source, timeout=30.0)) as source_conn,
             contextlib.closing(sqlite3.connect(temporary, timeout=30.0)) as destination_conn,
         ):
             source_conn.backup(destination_conn)
+            # Snapshots must be standalone rollback-journal files with no WAL sidecars.
+            destination_conn.execute("PRAGMA journal_mode = DELETE")
         result = check_database(temporary)
         os.replace(temporary, destination)
         return result
     except (OSError, sqlite3.DatabaseError) as error:
         raise ReleaseAssetError(f"Unable to create SQLite snapshot: {error}") from error
     finally:
-        temporary.unlink(missing_ok=True)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            Path(str(temporary) + suffix).unlink(missing_ok=True)
 
 
 def compress_zstd(source: Path, destination: Path) -> None:
@@ -565,7 +569,8 @@ def prepare_release(
             "sync_status": _public_report(sync_status),
         }
         _write_json(temporary / MANIFEST_FILENAME, manifest)
-        snapshot.unlink()
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            Path(str(snapshot) + suffix).unlink(missing_ok=True)
 
         checksum_targets = [
             path

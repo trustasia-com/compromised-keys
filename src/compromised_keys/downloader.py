@@ -1,19 +1,21 @@
 import asyncio
+import base64
+import binascii
 import csv
 import hashlib
 import json
 import logging
 import os
+import re
 import time
 from typing import Dict, List, Optional, Tuple
 
 import aiohttp
 import requests
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization
 
 from compromised_keys import config
 from compromised_keys.atomic_io import atomic_write
+from compromised_keys.ca_store import parse_ccadb_pem_csv
 from compromised_keys.parser import is_tls_capable_intermediate
 from compromised_keys.public_http import PublicResolver, public_url_middleware, validate_public_url
 
@@ -25,11 +27,71 @@ CCADB_CACHE_FIELDS = (
     "CA Owner",
     "Certificate Name",
     "SHA-256 Fingerprint",
+    "Parent SHA-256 Fingerprint",
     "TLS Capable",
+    "SMIME Capable",
+    "Code Signing Capable",
+    "Technically Constrained",
+    "Mozilla Status",
+    "Chrome Status",
+    "Apple Status",
+    "Microsoft Status",
+    "Revocation Status",
     "Certificate Record Type",
     "JSON Array of All Full CRL URLs",
     "JSON Array of Partitioned CRLs",
 )
+
+_PEM_CRL_RE = re.compile(
+    rb"-----BEGIN X509 CRL-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END X509 CRL-----"
+)
+
+
+def _normalize_crl_envelope(content: bytes) -> bytes:
+    """Fast O(1) PEM/DER CRL envelope check without full ASN.1 entry parsing.
+
+    Rejects HTTP 200 HTML/text error pages and truncated responses in microseconds
+    so the asyncio download loop is never blocked by parsing massive CRLs. Full
+    ASN.1 and signature verification happens once inside the parser worker pool.
+    """
+    if not content:
+        raise ValueError("Empty CRL response")
+
+    data = content
+    if b"-----BEGIN X509 CRL-----" in content[:1024]:
+        match = _PEM_CRL_RE.search(content)
+        if not match:
+            raise ValueError("Malformed PEM CRL")
+        try:
+            data = base64.b64decode(b"".join(match.group(1).split()), validate=True)
+        except (ValueError, binascii.Error) as error:
+            raise ValueError("Invalid base64 in PEM CRL") from error
+
+    if len(data) < 8 or data[0] != 0x30:
+        raise ValueError("CRL response is not a DER SEQUENCE")
+
+    # Parse DER outer SEQUENCE length.
+    first_len = data[1]
+    if first_len < 0x80:
+        header_len = 2
+        body_len = first_len
+    elif first_len == 0x80:
+        raise ValueError("Indefinite-length BER CRL is not supported")
+    else:
+        num_len_bytes = first_len & 0x7F
+        if num_len_bytes > 4 or len(data) < 2 + num_len_bytes:
+            raise ValueError("Invalid DER length header in CRL")
+        header_len = 2 + num_len_bytes
+        body_len = int.from_bytes(data[2:header_len], "big")
+
+    if header_len + body_len != len(data):
+        raise ValueError(
+            f"Truncated or trailing data in DER CRL (expected {header_len + body_len}, got {len(data)})"
+        )
+    # First element of CertificateList MUST be TBSCertList (SEQUENCE = 0x30).
+    if header_len >= len(data) or data[header_len] != 0x30:
+        raise ValueError("CRL outer SEQUENCE does not start with TBSCertList")
+    return data
 
 
 class CCADBRequestError(RuntimeError):
@@ -94,12 +156,23 @@ class Downloader:
         data = cls._ccadb_section(record, "CertificateData")
         endpoints = cls._ccadb_section(record, "PertainingToCertificatesIssued")
         capabilities = cls._ccadb_section(record, "Capabilities")
+        root_store = cls._ccadb_section(record, "RootStoreStatus")
+        revocation = cls._ccadb_section(record, "RevocationInformation")
         row = {
             "Salesforce Record ID": certificate.get("CCADBUniqueID", ""),
             "CA Owner": certificate.get("CAOwner", ""),
             "Certificate Name": certificate.get("CertificateName", ""),
             "SHA-256 Fingerprint": data.get("SHA256Fingerprint", ""),
+            "Parent SHA-256 Fingerprint": data.get("ParentSHA256Fingerprint", ""),
             "TLS Capable": capabilities.get("TLSCapable", ""),
+            "SMIME Capable": capabilities.get("SMIMECapable", ""),
+            "Code Signing Capable": capabilities.get("CodeSigningCapable", ""),
+            "Technically Constrained": data.get("TechnicallyConstrained", ""),
+            "Mozilla Status": root_store.get("MozillaStatus", ""),
+            "Chrome Status": root_store.get("ChromeStatus", ""),
+            "Apple Status": root_store.get("AppleStatus", ""),
+            "Microsoft Status": root_store.get("MicrosoftStatus", ""),
+            "Revocation Status": revocation.get("RevocationStatus", ""),
             "Certificate Record Type": certificate.get("CertificateRecordType", ""),
         }
         # Only eligible intermediates supply CRLs; unrelated malformed fields must
@@ -298,15 +371,101 @@ class Downloader:
                 os.remove(temp_path)
             return None
 
-    def _record_success(self, url: str, content: bytes):
+    def download_ccadb_pems(self, url_template: str = "") -> Dict[str, bytes]:
+        """Download and cache CCADB CA PEM CSVs by decade, returning {sha256_fp: der_bytes}."""
+        url_template = url_template or config.CCADB_PEM_URL_TEMPLATE
+        pem_dir = os.path.join(self.cache_dir, "ccadb_pems")
+        os.makedirs(pem_dir, exist_ok=True)
+        cache_ttl = max(config.CCADB_PEM_CACHE_TTL_HOURS, 0) * 3600
+        start_decade = config.CCADB_API_START_DECADE
+        end_decade = min(config.CCADB_API_END_DECADE, 2030)
+
+        pems_by_fp: Dict[str, bytes] = {}
+        with requests.Session() as session:
+            for decade in range(start_decade, end_decade + 1, 10):
+                filepath = os.path.join(pem_dir, f"ccadb_pems_{decade}.csv")
+                use_cache = (
+                    cache_ttl
+                    and os.path.isfile(filepath)
+                    and os.path.getsize(filepath) > 0
+                    and time.time() - os.path.getmtime(filepath) < cache_ttl
+                )
+                if not use_cache:
+                    url = url_template.format(decade=decade)
+                    downloaded = False
+                    for attempt in range(min(3, config.CCADB_MAX_ATTEMPTS)):
+                        try:
+                            resp = session.get(url, timeout=120)
+                            if resp.status_code == 200 and resp.content:
+                                with atomic_write(filepath, "wb") as handle:
+                                    handle.write(resp.content)
+                                downloaded = True
+                                break
+                            if resp.status_code in {404}:
+                                downloaded = True
+                                break
+                            logger.warning(
+                                "CCADB PEM decade %d returned HTTP %d (attempt %d)",
+                                decade,
+                                resp.status_code,
+                                attempt + 1,
+                            )
+                        except requests.RequestException as error:
+                            logger.warning(
+                                "CCADB PEM decade %d failed (attempt %d): %s",
+                                decade,
+                                attempt + 1,
+                                error,
+                            )
+                        if attempt + 1 < min(3, config.CCADB_MAX_ATTEMPTS):
+                            time.sleep(min(5 * (attempt + 1), 30))
+                    if not downloaded and not os.path.isfile(filepath):
+                        continue
+                if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
+                    try:
+                        parsed = parse_ccadb_pem_csv(filepath)
+                        pems_by_fp.update(parsed)
+                        logger.info(
+                            "Loaded %d verified CCADB CA certificates for decade %d",
+                            len(parsed),
+                            decade,
+                        )
+                    except Exception as error:
+                        logger.warning("Failed to parse CCADB PEM decade %d: %s", decade, error)
+        return pems_by_fp
+
+    def _record_success(
+        self,
+        url: str,
+        content_hash: str,
+        *,
+        etag: Optional[str] = None,
+        last_modified: Optional[str] = None,
+        batch_successes: Optional[List] = None,
+    ):
+        if batch_successes is not None:
+            batch_successes.append((url, content_hash, etag, last_modified))
+            return
         if not self.data_manager:
             return
         try:
-            self.data_manager.record_crl_success(url, hashlib.sha256(content).hexdigest())
+            self.data_manager.record_crl_success(
+                url, content_hash, etag=etag, last_modified=last_modified
+            )
         except Exception as e:
             logger.debug(f"Failed to record CRL success for {url}: {e}")
 
-    def _record_failure(self, url: str, status: int, error: str):
+    def _record_failure(
+        self,
+        url: str,
+        status: int,
+        error: str,
+        *,
+        batch_failures: Optional[List] = None,
+    ):
+        if batch_failures is not None:
+            batch_failures.append((url, status, error))
+            return
         if not self.data_manager:
             return
         try:
@@ -314,14 +473,31 @@ class Downloader:
         except Exception as e:
             logger.debug(f"Failed to record CRL failure for {url}: {e}")
 
+    def _crl_filepath(self, url: str) -> str:
+        url_hash = hashlib.sha256(url.encode()).hexdigest()
+        return os.path.join(self.cache_dir, f"crl_{url_hash}.crl")
+
     async def _download_crl_with_retry(
         self,
         session: aiohttp.ClientSession,
         url: str,
         semaphore: asyncio.Semaphore,
+        *,
+        cache_state: Optional[Dict[str, Dict[str, Optional[str]]]] = None,
+        batch_successes: Optional[List] = None,
+        batch_failures: Optional[List] = None,
+        force_reparse: bool = False,
     ) -> Optional[Tuple[str, bool]]:
-        url_hash = hashlib.sha256(url.encode()).hexdigest()
-        filepath = os.path.join(self.cache_dir, f"crl_{url_hash}.crl")
+        filepath = self._crl_filepath(url)
+        cached = (cache_state or {}).get(url)
+        file_exists = os.path.isfile(filepath)
+
+        request_headers: Dict[str, str] = {}
+        if cached and file_exists:
+            if cached.get("etag"):
+                request_headers["If-None-Match"] = cached["etag"]
+            if cached.get("last_modified"):
+                request_headers["If-Modified-Since"] = cached["last_modified"]
 
         last_status: int = -1
         last_error: str = ""
@@ -331,46 +507,91 @@ class Downloader:
                 try:
                     validate_public_url(url)
                     timeout = aiohttp.ClientTimeout(total=30, connect=10)
-                    async with session.get(url, timeout=timeout, allow_redirects=True) as response:
+                    get_kwargs = {"timeout": timeout, "allow_redirects": True}
+                    if request_headers:
+                        get_kwargs["headers"] = request_headers
+                    async with session.get(url, **get_kwargs) as response:
                         last_status = response.status
+                        headers = getattr(response, "headers", None) or {}
+                        etag = headers.get("ETag") or headers.get("etag")
+                        last_modified = headers.get("Last-Modified") or headers.get("last-modified")
+
+                        if (
+                            response.status == 304
+                            and file_exists
+                            and cached
+                            and cached.get("last_hash")
+                        ):
+                            content_hash = cached["last_hash"]
+                            self._record_success(
+                                url,
+                                content_hash,
+                                etag=etag or cached.get("etag"),
+                                last_modified=last_modified or cached.get("last_modified"),
+                                batch_successes=batch_successes,
+                            )
+                            needs_parsing = force_reparse or (
+                                cached.get("parsed_hash") != content_hash
+                            )
+                            return filepath, needs_parsing
+
                         if response.status == 200:
                             chunks = bytearray()
                             async for chunk in response.content.iter_chunked(64 * 1024):
                                 if len(chunks) + len(chunk) > config.CRL_MAX_BYTES:
                                     raise ValueError("CRL response exceeds CRL_MAX_BYTES")
                                 chunks.extend(chunk)
-                            content = bytes(chunks)
-                            try:
-                                crl = x509.load_der_x509_crl(content)
-                            except ValueError:
-                                crl = x509.load_pem_x509_crl(content)
-                            # Normalize PEM mirrors and reject HTTP-200 error documents.
-                            _ = crl.extensions
-                            content = crl.public_bytes(serialization.Encoding.DER)
+                            content = _normalize_crl_envelope(bytes(chunks))
+                            content_hash = hashlib.sha256(content).hexdigest()
 
-                            if os.path.exists(filepath):
-                                with open(filepath, "rb") as f:
-                                    if (
-                                        hashlib.sha256(content).hexdigest()
-                                        == hashlib.sha256(f.read()).hexdigest()
-                                    ):
-                                        self._record_success(url, content)
-                                        needs_parsing = (
-                                            self.data_manager is not None
-                                            and self.data_manager.crl_needs_parsing(
-                                                url, hashlib.sha256(content).hexdigest()
-                                            )
+                            unchanged = False
+                            if file_exists:
+                                if cached and cached.get("last_hash") == content_hash:
+                                    unchanged = True
+                                else:
+                                    with open(filepath, "rb") as f:
+                                        unchanged = (
+                                            hashlib.sha256(f.read()).hexdigest() == content_hash
                                         )
-                                        return filepath, needs_parsing
+
+                            if unchanged:
+                                self._record_success(
+                                    url,
+                                    content_hash,
+                                    etag=etag,
+                                    last_modified=last_modified,
+                                    batch_successes=batch_successes,
+                                )
+                                if force_reparse:
+                                    needs_parsing = True
+                                elif cached is not None:
+                                    needs_parsing = cached.get("parsed_hash") != content_hash
+                                else:
+                                    needs_parsing = (
+                                        self.data_manager is not None
+                                        and self.data_manager.crl_needs_parsing(url, content_hash)
+                                    )
+                                return filepath, needs_parsing
 
                             with atomic_write(filepath, "wb") as f:
                                 f.write(content)
-                            self._record_success(url, content)
+                            self._record_success(
+                                url,
+                                content_hash,
+                                etag=etag,
+                                last_modified=last_modified,
+                                batch_successes=batch_successes,
+                            )
                             logger.debug(f"Downloaded updated CRL from {url}")
                             return filepath, True
                         elif response.status in (403, 404, 410):
                             logger.debug(f"CRL {url} returned {response.status}, skipping.")
-                            self._record_failure(url, response.status, f"HTTP {response.status}")
+                            self._record_failure(
+                                url,
+                                response.status,
+                                f"HTTP {response.status}",
+                                batch_failures=batch_failures,
+                            )
                             return None
                         else:
                             last_error = f"HTTP {response.status}"
@@ -392,13 +613,17 @@ class Downloader:
                     last_status = -2
                     last_error = f"unexpected: {e}"
                     logger.error(f"CRL {url} unexpected error: {e}")
-                    self._record_failure(url, last_status, last_error)
+                    self._record_failure(
+                        url, last_status, last_error, batch_failures=batch_failures
+                    )
                     return None
 
                 if attempt < self.max_retries - 1:
                     await asyncio.sleep(1 * (attempt + 1))
 
-            self._record_failure(url, last_status, last_error or "unknown")
+            self._record_failure(
+                url, last_status, last_error or "unknown", batch_failures=batch_failures
+            )
             return None
 
     async def _download_crl_group(
@@ -407,22 +632,48 @@ class Downloader:
         urls: List[str],
         semaphore: asyncio.Semaphore,
         downloads: Optional[Dict] = None,
+        *,
+        cache_state: Optional[Dict[str, Dict[str, Optional[str]]]] = None,
+        batch_successes: Optional[List] = None,
+        batch_failures: Optional[List] = None,
+        force_reparse: bool = False,
     ) -> Optional[Tuple[str, bool]]:
         """Try equivalent CRL URLs in order and stop after the first success."""
         for url in urls:
             if downloads is None:
-                result = await self._download_crl_with_retry(session, url, semaphore)
+                result = await self._download_crl_with_retry(
+                    session,
+                    url,
+                    semaphore,
+                    cache_state=cache_state,
+                    batch_successes=batch_successes,
+                    batch_failures=batch_failures,
+                    force_reparse=force_reparse,
+                )
             else:
                 if url not in downloads:
                     downloads[url] = asyncio.create_task(
-                        self._download_crl_with_retry(session, url, semaphore)
+                        self._download_crl_with_retry(
+                            session,
+                            url,
+                            semaphore,
+                            cache_state=cache_state,
+                            batch_successes=batch_successes,
+                            batch_failures=batch_failures,
+                            force_reparse=force_reparse,
+                        )
                     )
                 result = await downloads[url]
             if result is not None:
                 return result
         return None
 
-    async def download_crl_groups(self, url_groups: List[List[str]]) -> List[Tuple[str, bool]]:
+    async def download_crl_groups(
+        self,
+        url_groups: List[List[str]],
+        *,
+        force_reparse: bool = False,
+    ) -> List[Tuple[str, bool]]:
         """Download logical CRLs, using each inner URL list as ordered mirrors."""
         results = []
         semaphore = asyncio.Semaphore(self.concurrency)
@@ -433,6 +684,22 @@ class Downloader:
             candidate_count,
             self.concurrency,
         )
+
+        cache_state = self.data_manager.get_crl_cache_state() if self.data_manager else None
+        batch_successes: List = []
+        batch_failures: List = []
+
+        def _flush_batches() -> None:
+            if not self.data_manager or (not batch_successes and not batch_failures):
+                return
+            succ = list(batch_successes)
+            fail = list(batch_failures)
+            batch_successes.clear()
+            batch_failures.clear()
+            try:
+                self.data_manager.record_crl_batch(succ, fail)
+            except Exception as exc:
+                logger.warning("Failed to flush CRL status batch: %s", exc)
 
         resolver = PublicResolver()
         connector = aiohttp.TCPConnector(
@@ -451,10 +718,21 @@ class Downloader:
                 async def worker():
                     nonlocal completed
                     for urls in groups:
-                        result = await self._download_crl_group(session, urls, semaphore, downloads)
+                        result = await self._download_crl_group(
+                            session,
+                            urls,
+                            semaphore,
+                            downloads,
+                            cache_state=cache_state,
+                            batch_successes=batch_successes,
+                            batch_failures=batch_failures,
+                            force_reparse=force_reparse,
+                        )
                         if result is not None:
                             results.append(result)
                         completed += 1
+                        if len(batch_successes) + len(batch_failures) >= 500:
+                            _flush_batches()
                         if completed % 1000 == 0 or completed == len(url_groups):
                             logger.info(
                                 "Logical CRL download progress: %d/%d", completed, len(url_groups)
@@ -464,6 +742,7 @@ class Downloader:
                     *(worker() for _ in range(min(self.concurrency, len(url_groups))))
                 )
         finally:
+            _flush_batches()
             await resolver.close()
 
         success_count = len(results)

@@ -1,14 +1,17 @@
 # Data Model
 
-The SQLite database uses schema version 3 and separates certificate facts from
+The SQLite database uses schema version 4 (with automatic lossless migration from
+schema version 3) and separates certificate facts, cryptographic trust/evidence, and
 provider-specific query state.
 
 | Table | Purpose |
 |:--|:--|
-| `revoked_certs` | Serial and issuer identity, revocation date, AKI provenance, public key and certificate metadata. |
-| `lookup_state` | Outcome, miss/error counters and next retry for each `(serial_number, issuer, source)`. |
+| `revoked_certs` | Serial and issuer identity, revocation & observation dates, AKI provenance, dual public-key fingerprints (`key_hash`, `spki_sha256`), EC curve, certificate metadata, and cryptographic CRL/leaf verification provenance. |
+| `ca_certificates` | CCADB root and intermediate CA certificates (`cert_der`), trust-store inclusion status, capabilities (`tls_capable`, `smime_capable`, `code_signing_capable`), and evaluated chain trust. |
+| `crl_evidence` | Content-addressed inventory of archived signed DER CRLs that introduced new or backfilled `keyCompromise` evidence, with bundle and Internet Archive URIs. |
+| `lookup_state` | Outcome, miss/error counters and next retry for each `(serial_number, issuer, source)`; resolved rows are pruned once a public key is accepted. |
 | `record_exclusions` | Exact operator exclusions with reason, actor, timestamps and optional expiry. |
-| `crl_status` | CCADB source attribution, download health and parsing checkpoint. |
+| `crl_status` | CCADB source attribution, HTTP validators (`etag`, `last_modified`), verification status, download health and parsing checkpoint. |
 | `sync_runs`, `source_runs` | Complete-run and per-source statistics and status. |
 
 Serial and AKI are lowercase hexadecimal. CT requests convert these values to bytes

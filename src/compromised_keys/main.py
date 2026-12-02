@@ -3,13 +3,17 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import sqlite3
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from compromised_keys import config
+from compromised_keys.atomic_io import atomic_write, utcnow_iso_z
+from compromised_keys.ca_store import CATrustStore, build_ca_certificate_records
 from compromised_keys.ct_client import CTClient
 from compromised_keys.data_manager import DataManager
 from compromised_keys.downloader import Downloader
@@ -18,6 +22,50 @@ from compromised_keys.lookup import LookupOutcome
 from compromised_keys.parser import CCADBParser, CRLParser
 
 logger = logging.getLogger(__name__)
+
+_WORKER_CA_STORE: Optional[CATrustStore] = None
+
+
+def _worker_init_ca_store(db_path: str, verify_signatures: bool) -> None:
+    """Initialize read-only CCADB CA trust store once per parser worker."""
+    global _WORKER_CA_STORE
+    if not verify_signatures or not db_path or not os.path.isfile(db_path):
+        _WORKER_CA_STORE = None
+        return
+    try:
+        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        with sqlite3.connect(uri, uri=True) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT sha256_fp, subject_dn, normalized_subject, ski, aki, "
+                "ca_owner, record_type, chain_trusted, cert_der "
+                "FROM ca_certificates WHERE cert_der IS NOT NULL"
+            ).fetchall()
+        _WORKER_CA_STORE = CATrustStore.from_der_records([dict(row) for row in rows])
+    except sqlite3.Error as error:
+        logger.warning("Worker could not load CA trust store from %s: %s", db_path, error)
+        _WORKER_CA_STORE = None
+
+
+def _worker_parse_crl(path: str, expected_ca_sha256: str, url: str) -> Dict:
+    return CRLParser.parse_and_verify(
+        path,
+        ca_store=_WORKER_CA_STORE,
+        expected_ca_sha256=expected_ca_sha256,
+        url=url,
+    )
+
+
+def _stage_crl_evidence(source_path: str, crl_sha256: str, evidence_dir: str) -> bool:
+    """Copy a verified signed CRL DER into content-addressed staging directory."""
+    staging_root = Path(evidence_dir) / "staging" / crl_sha256[:2]
+    target = staging_root / f"{crl_sha256}.crl"
+    if target.is_file():
+        return False
+    staging_root.mkdir(parents=True, exist_ok=True)
+    with open(source_path, "rb") as src, atomic_write(target, "wb") as dst:
+        shutil.copyfileobj(src, dst, length=1024 * 1024)
+    return True
 
 
 class SyncError(RuntimeError):
@@ -31,20 +79,80 @@ class SyncError(RuntimeError):
         self.diagnostic = diagnostic or {}
 
 
-def _utcnow_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+def backfill_from_cached_crls(
+    data_manager: DataManager,
+    cache_dir: str = "",
+    evidence_dir: str = "",
+) -> Dict[str, int]:
+    """Verify locally cached CRLs against CCADB CA certificates and upgrade historical records."""
+    ca_store = CATrustStore.from_database(data_manager)
+    cache_root = Path(cache_dir or config.CACHE_DIR)
+    ev_dir = evidence_dir or config.EVIDENCE_DIR
+    cache_state = data_manager.get_crl_cache_state()
+    backfilled = 0
+    captured = 0
+    checked = 0
+    rejected = 0
+    data_manager.enable_wal()
+    with sqlite3.connect(data_manager.db_path) as shared_conn:
+        for url, info in cache_state.items():
+            url_hash = hashlib.sha256(url.encode()).hexdigest()
+            crl_path = cache_root / f"crl_{url_hash}.crl"
+            if not crl_path.is_file():
+                continue
+            checked += 1
+            try:
+                parsed = CRLParser.parse_and_verify(
+                    str(crl_path),
+                    ca_store=ca_store,
+                    expected_ca_sha256=(info.get("sha256_fp") or "").lower(),
+                    url=url,
+                )
+            except Exception:
+                continue
+            ev = parsed["evidence"]
+            if len(ca_store) > 0 and not ev["verified"]:
+                if ev["verification_status"] in {"invalid_signature", "missing_crl_sign_ku"}:
+                    rejected += 1
+                continue
+            write_stats = data_manager.save_revoked_certs(
+                parsed["revoked_certs"],
+                crl_hash=parsed["raw_sha256"],
+                crl_evidence=ev,
+                conn=shared_conn,
+            )
+            backfilled += write_stats.get("backfilled", 0)
+            if (
+                ev["verified"]
+                and (
+                    write_stats.get("inserted", 0)
+                    + write_stats.get("backfilled", 0)
+                    + write_stats.get("revocation_date_changed", 0)
+                )
+                > 0
+                and _stage_crl_evidence(str(crl_path), parsed["crl_sha256"], ev_dir)
+            ):
+                captured += 1
+    return {
+        "ca_certs_available": len(ca_store),
+        "cached_crls_checked": checked,
+        "records_backfilled": backfilled,
+        "crl_evidence_captured": captured,
+        "crl_signature_rejected": rejected,
+    }
 
 
 class CompromisedKeysManager:
-    def __init__(self, ct_provider=None):
+    def __init__(self, ct_provider=None, evidence_dir: str = ""):
         self.data_manager = DataManager()
         self.downloader = Downloader(data_manager=self.data_manager)
         self.ct_client = ct_provider if ct_provider else CTClient()
         self.ct_enabled = ct_provider is not None or bool(config.CT_SERVER_HOST)
         self.exporter = Exporter()
+        self.evidence_dir = evidence_dir or config.EVIDENCE_DIR
 
     # ------------------------------------------------------------------
-    # CRL phase
+    # CCADB CA trust store & CRL phase
     # ------------------------------------------------------------------
 
     def _register_crl_sources(self, sources: List[Dict]):
@@ -57,14 +165,68 @@ class CompromisedKeysManager:
             ]
         )
 
-    async def crl_sync_only(self) -> Dict:
-        """Download CRLs for TLS-capable CCADB intermediates and parse keyCompromise revocations."""
+    def _sync_ca_trust_store(self, ccadb_csv_path: str) -> int:
+        """Download CCADB CA PEMs (cached) and update the SQLite ca_certificates trust store."""
+        download_pems = getattr(self.downloader, "download_ccadb_pems", None)
+        upsert_cas = getattr(self.data_manager, "upsert_ca_certificates", None)
+        if not callable(download_pems) or not callable(upsert_cas):
+            return 0
+        if not os.path.isfile(ccadb_csv_path):
+            return 0
+        try:
+            pems_by_fp = download_pems()
+            if not pems_by_fp:
+                existing = self.data_manager.get_ca_certificates(with_der_only=True)
+                if existing:
+                    logger.warning(
+                        "CCADB PEM fetch returned 0 certs; reusing %d cached CA certificates",
+                        len(existing),
+                    )
+                return len(existing)
+            ccadb_rows = CCADBParser.load_all_rows(ccadb_csv_path)
+            records = build_ca_certificate_records(ccadb_rows, pems_by_fp)
+            count = upsert_cas(records)
+            logger.info("Synchronized %d CCADB CA certificates into trust store", count)
+            return count
+        except Exception as error:
+            logger.warning("CCADB CA PEM sync degraded (using cached store if present): %s", error)
+            get_cas = getattr(self.data_manager, "get_ca_certificates", None)
+            return len(get_cas(with_der_only=True)) if callable(get_cas) else 0
+
+    def _load_ca_store(self) -> Optional[CATrustStore]:
+        get_cas = getattr(self.data_manager, "get_ca_certificates", None)
+        if not callable(get_cas):
+            return None
+        certs = get_cas(with_der_only=True)
+        return CATrustStore.from_der_records(certs) if certs else None
+
+    async def crl_sync_only(
+        self,
+        *,
+        force_backfill_evidence: bool = False,
+        verify_signatures: Optional[bool] = None,
+    ) -> Dict:
+        """Download CRLs for TLS-capable CCADB intermediates, verify, and parse keyCompromise."""
+        verify_sigs = (
+            config.CRL_VERIFY_SIGNATURES if verify_signatures is None else verify_signatures
+        )
         stats = {
             "crl_urls_found": 0,
             "crl_files_downloaded": 0,
             "crl_download_errors": 0,
             "total_revoked_found": 0,
+            "revoked_inserted": 0,
+            "evidence_backfilled": 0,
+            "revocation_date_changed": 0,
+            "crl_verified_count": 0,
+            "crl_signature_rejected": 0,
+            "crl_evidence_captured": 0,
+            "ca_certificates_loaded": 0,
         }
+
+        enable_wal = getattr(getattr(self, "data_manager", None), "enable_wal", None)
+        if callable(enable_wal):
+            enable_wal()
 
         ccadb_path = self.downloader.download_ccadb_records()
         if not ccadb_path:
@@ -77,6 +239,9 @@ class CompromisedKeysManager:
             scope = CCADBParser.load_intermediate_scope(ccadb_path)
         except ValueError as error:
             raise SyncError(f"CCADB scope validation failed: {error}") from error
+
+        if verify_sigs:
+            stats["ca_certificates_loaded"] = self._sync_ca_trust_store(ccadb_path)
 
         sources = scope.crl_sources
         stats.update(
@@ -94,7 +259,19 @@ class CompromisedKeysManager:
 
         self._register_crl_sources(sources)
 
-        crl_results = await self.downloader.download_crl_groups(url_groups)
+        # Map cached CRL file paths back to (url, expected_ca_sha256) for verification & attribution.
+        path_meta: Dict[str, Tuple[str, str]] = {}
+        cache_dir = getattr(self.downloader, "cache_dir", config.CACHE_DIR)
+        for source in sources:
+            fp = (source.get("sha256_fp") or "").lower()
+            for url in source.get("urls", [source["url"]]):
+                url_hash = hashlib.sha256(url.encode()).hexdigest()
+                path_meta[os.path.join(cache_dir, f"crl_{url_hash}.crl")] = (url, fp)
+
+        if force_backfill_evidence:
+            crl_results = await self.downloader.download_crl_groups(url_groups, force_reparse=True)
+        else:
+            crl_results = await self.downloader.download_crl_groups(url_groups)
 
         all_downloaded = list(dict.fromkeys(path for path, _updated in crl_results if path))
         updated_crls = list(
@@ -105,36 +282,102 @@ class CompromisedKeysManager:
         stats["crl_unchanged_skipped"] = len(all_downloaded) - len(updated_crls)
 
         if updated_crls:
-            logger.info(f"Starting parallel parsing for {len(updated_crls)} updated CRLs...")
-            with ProcessPoolExecutor(max_workers=config.CRL_PARSE_WORKERS) as executor:
-                paths = iter(updated_crls)
-                pending = {}
+            db_path = getattr(self.data_manager, "db_path", "")
+            ca_store_active = verify_sigs and stats["ca_certificates_loaded"] > 0
+            evidence_dir = getattr(self, "evidence_dir", config.EVIDENCE_DIR)
+            logger.info(
+                "Starting single-pass parallel parsing for %d CRLs (verify_signatures=%s)...",
+                len(updated_crls),
+                ca_store_active,
+            )
+            shared_conn = sqlite3.connect(db_path) if db_path and os.path.isfile(db_path) else None
+            try:
+                if shared_conn is not None:
+                    shared_conn.execute("PRAGMA synchronous = NORMAL")
+                with ProcessPoolExecutor(
+                    max_workers=config.CRL_PARSE_WORKERS,
+                    initializer=_worker_init_ca_store,
+                    initargs=(db_path, ca_store_active),
+                ) as executor:
+                    paths = iter(updated_crls)
+                    pending = {}
 
-                def submit_next():
-                    path = next(paths, None)
-                    if path is not None:
-                        pending[executor.submit(CRLParser.get_revoked_serials, path)] = path
-
-                for _ in range(config.CRL_PARSE_WORKERS * 2):
-                    submit_next()
-                while pending:
-                    completed, _ = wait(pending, return_when=FIRST_COMPLETED)
-                    for future in completed:
-                        path = pending.pop(future)
-                        try:
-                            revoked_certs = future.result()
-                            digest = hashlib.sha256()
-                            with open(path, "rb") as stream:
-                                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                                    digest.update(chunk)
-                            self.data_manager.save_revoked_certs(
-                                revoked_certs, crl_hash=digest.hexdigest()
+                    def submit_next():
+                        path = next(paths, None)
+                        if path is not None:
+                            url, expected_fp = path_meta.get(path, ("", ""))
+                            pending[executor.submit(_worker_parse_crl, path, expected_fp, url)] = (
+                                path,
+                                url,
                             )
-                            stats["total_revoked_found"] += len(revoked_certs)
-                        except Exception as error:
-                            stats["crl_parse_errors"] += 1
-                            logger.error("Error parsing or saving %s: %s", path, error)
+
+                    for _ in range(config.CRL_PARSE_WORKERS * 2):
                         submit_next()
+                    while pending:
+                        completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                        for future in completed:
+                            path, url = pending.pop(future)
+                            try:
+                                parsed = future.result()
+                                evidence = parsed["evidence"]
+                                crl_sha256 = parsed["crl_sha256"]
+                                raw_sha256 = parsed["raw_sha256"]
+                                revoked_certs = parsed["revoked_certs"]
+
+                                if ca_store_active and evidence["verification_status"] in {
+                                    "invalid_signature",
+                                    "missing_crl_sign_ku",
+                                }:
+                                    stats["crl_signature_rejected"] += 1
+                                    logger.warning(
+                                        "Rejected CRL %s (%s): %s",
+                                        url or path,
+                                        crl_sha256[:12],
+                                        evidence["verification_status"],
+                                    )
+                                    if url and hasattr(self.data_manager, "record_crl_failure"):
+                                        self.data_manager.record_crl_failure(
+                                            url, -3, f"crl_{evidence['verification_status']}"
+                                        )
+                                    submit_next()
+                                    continue
+
+                                if evidence["verified"]:
+                                    stats["crl_verified_count"] += 1
+
+                                write_stats = self.data_manager.save_revoked_certs(
+                                    revoked_certs,
+                                    crl_hash=raw_sha256,
+                                    crl_evidence=evidence,
+                                    conn=shared_conn,
+                                )
+                                stats["total_revoked_found"] += len(revoked_certs)
+                                if isinstance(write_stats, dict):
+                                    stats["revoked_inserted"] += write_stats.get("inserted", 0)
+                                    stats["evidence_backfilled"] += write_stats.get("backfilled", 0)
+                                    stats["revocation_date_changed"] += write_stats.get(
+                                        "revocation_date_changed", 0
+                                    )
+                                    needs_evidence = (
+                                        evidence["verified"]
+                                        and (
+                                            write_stats.get("inserted", 0)
+                                            + write_stats.get("backfilled", 0)
+                                            + write_stats.get("revocation_date_changed", 0)
+                                        )
+                                        > 0
+                                    )
+                                    if needs_evidence and _stage_crl_evidence(
+                                        path, crl_sha256, evidence_dir
+                                    ):
+                                        stats["crl_evidence_captured"] += 1
+                            except Exception as error:
+                                stats["crl_parse_errors"] += 1
+                                logger.error("Error parsing or saving %s: %s", path, error)
+                            submit_next()
+            finally:
+                if shared_conn is not None:
+                    shared_conn.close()
 
         issuer_aki_stats = self.data_manager.propagate_unique_crl_aki_by_issuer()
         stats["crl_issuer_aki_updated"] = issuer_aki_stats["updated"]
@@ -168,6 +411,12 @@ class CompromisedKeysManager:
             "requests_failed": 0,
             "outcomes": {},
         }
+        provider = getattr(self.ct_client, "provider", None)
+        if provider is not None and getattr(provider, "ca_store", None) is None:
+            ca_store = self._load_ca_store()
+            if ca_store is not None:
+                provider.ca_store = ca_store
+
         pending_records = self.data_manager.get_pending_lookup_records(
             source, require_aki=True, ignore_retry=ignore_retry
         )
@@ -209,8 +458,7 @@ class CompromisedKeysManager:
     # ------------------------------------------------------------------
 
     def _export_all(self):
-        all_compromised = self.data_manager.get_all_compromised_keys()
-        version = self.exporter.export_all(all_compromised)
+        version = self.exporter.export_all(self.data_manager.iter_all_compromised_keys())
         return version, self.data_manager.get_db_stats()
 
     def _verify_exports(self) -> bool:
@@ -260,6 +508,8 @@ class CompromisedKeysManager:
         for source in ("ct", "crtsh"):
             if report["stages"].get(source, {}).get("status") in {"failed", "degraded"}:
                 warnings.append(f"optional_source_{source}_degraded")
+        if crl.get("crl_signature_rejected", 0):
+            warnings.append("crl_signature_rejections_observed")
         status = "blocked" if blockers else ("degraded" if warnings else "ready")
         return {"status": status, "blockers": blockers, "warnings": warnings}
 
@@ -275,7 +525,7 @@ class CompromisedKeysManager:
         previous_crl = self.data_manager.get_previous_source_stats("crl", run_id)
         report: Dict = {
             "run_id": run_id,
-            "started_at": _utcnow_iso(),
+            "started_at": utcnow_iso_z(),
             "database_before": baseline,
             "stages": {},
         }
@@ -294,7 +544,7 @@ class CompromisedKeysManager:
                 "blockers": ["required_crl_stage_failed"],
                 "warnings": [],
             }
-            report["finished_at"] = _utcnow_iso()
+            report["finished_at"] = utcnow_iso_z()
             self.data_manager.record_source_run(run_id, "crl", "failed", report["stages"]["crl"])
             self.data_manager.finish_sync_run(run_id, "blocked", report)
             raise SyncError(str(error), report=report) from error
@@ -334,7 +584,11 @@ class CompromisedKeysManager:
             from compromised_keys.crt_sh_crawler import CrtShSupplementer
 
             try:
-                supplementer = CrtShSupplementer(mode=crtsh_mode, db_path=self.data_manager.db_path)
+                supplementer = CrtShSupplementer(
+                    mode=crtsh_mode,
+                    db_path=self.data_manager.db_path,
+                    ca_store=self._load_ca_store(),
+                )
                 report["stages"]["crtsh"] = await supplementer.run(
                     limit=crtsh_limit, export_results=False
                 )
@@ -359,6 +613,18 @@ class CompromisedKeysManager:
             report["stages"]["crtsh"].get("circuit_reason", ""),
         )
 
+        # 3b) Offline SPKI metadata backfill & resolved lookup_state pruning
+        backfill_fn = getattr(self.data_manager, "backfill_spki_metadata", None)
+        if callable(backfill_fn):
+            spki_stats = backfill_fn()
+            if spki_stats.get("updated"):
+                logger.info("Backfilled spki_sha256/ec_curve for %d records", spki_stats["updated"])
+        prune_fn = getattr(self.data_manager, "prune_resolved_lookup_state", None)
+        if callable(prune_fn):
+            pruned = prune_fn()
+            if pruned:
+                logger.info("Pruned %d resolved lookup_state rows", pruned)
+
         # 4) Export and evaluate release gates after all database writes.
         stage_started = time.monotonic()
         try:
@@ -366,7 +632,7 @@ class CompromisedKeysManager:
         except Exception as error:
             report["stages"]["export"] = {"status": "failed", "error": str(error)}
             report["release"] = {"status": "blocked", "blockers": ["export_failed"], "warnings": []}
-            report["finished_at"] = _utcnow_iso()
+            report["finished_at"] = utcnow_iso_z()
             self.data_manager.finish_sync_run(run_id, "blocked", report)
             raise SyncError("Export failed", report=report) from error
         report["stages"]["export"] = {
@@ -377,13 +643,15 @@ class CompromisedKeysManager:
         }
         report["database"] = db_stats
         report["release"] = self._release_gate(report, baseline, db_stats, previous_crl)
-        report["finished_at"] = _utcnow_iso()
+        report["finished_at"] = utcnow_iso_z()
         self.data_manager.finish_sync_run(run_id, report["release"]["status"], report)
         logger.info("=" * 50)
         logger.info(f"Cycle Summary (Version: {version}):")
         logger.info(
             f"  DL Success: {crl_stats.get('crl_files_downloaded', 0)}, "
-            f"Revocations observed: {crl_stats.get('total_revoked_found', 0)}"
+            f"Revocations observed: {crl_stats.get('total_revoked_found', 0)}, "
+            f"New: {crl_stats.get('revoked_inserted', 0)}, "
+            f"Evidence backfilled: {crl_stats.get('evidence_backfilled', 0)}"
         )
         ct_report = report["stages"]["ct"]
         if ct_report["status"] == "ok":
@@ -396,6 +664,7 @@ class CompromisedKeysManager:
         logger.info(
             f"  DB Total Records: {db_stats['total_revoked']}, "
             f"DB Total Keys: {db_stats['total_with_public_key']}, "
+            f"CRL Verified: {db_stats.get('crl_verified', 0)}, "
             f"Exclusions: {db_stats['active_exclusions']}, "
             f"Cleaned: {db_stats['cleaned']}"
         )

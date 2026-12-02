@@ -10,14 +10,17 @@ Validates that:
 """
 
 import logging
+import sqlite3
 from dataclasses import dataclass
+from typing import Optional
 
 from cryptography.hazmat.primitives import hashes
 
+from compromised_keys.ca_store import CATrustStore
 from compromised_keys.crypto_utils import (
     certificate_matches_record,
     classify_validated_type,
-    extract_cert_key_info,
+    extract_cert_key_details,
     get_cert_validity,
     is_precertificate,
     normalize_issuer,
@@ -37,6 +40,8 @@ class ValidationResult:
     issuer: str = ""
     spki_hex: str = ""
     key_hash: str = ""
+    spki_sha256: str = ""
+    ec_curve: Optional[str] = None
     key_algorithm: str = ""
     key_size: int = 0
     not_before: str = ""
@@ -44,13 +49,17 @@ class ValidationResult:
     cert_sha256: str = ""
     is_precert: bool = False
     validated_type: str = ""
+    cert_sig_verified: Optional[bool] = None
 
 
 class CertValidator:
     """Validates community-submitted certificates for key supplementation."""
 
-    def __init__(self, data_manager: DataManager = None):
+    def __init__(self, data_manager: DataManager = None, ca_store: Optional[CATrustStore] = None):
         self.data_manager = data_manager or DataManager()
+        self.ca_store = (
+            ca_store if ca_store is not None else CATrustStore.from_database(self.data_manager)
+        )
 
     def validate_submission(
         self,
@@ -96,24 +105,30 @@ class CertValidator:
                 error="Issuer mismatch. Certificate issuer does not match claimed issuer.",
             )
 
-        # Check if this serial+issuer exists in revoked_certs DB
-        # We need to find a matching record using normalized issuer comparison
-        import sqlite3
-
+        # Look up matching serial+issuer (normalized) and check active exclusions in one connection.
         found_record = None
+        excluded = False
+        target_issuer_norm = normalize_issuer(cert_issuer)
         with sqlite3.connect(self.data_manager.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            # Try exact match first
-            cursor.execute(
+            rows = conn.execute(
                 "SELECT * FROM revoked_certs WHERE serial_number = ?",
                 (cert_serial,),
-            )
-            rows = cursor.fetchall()
+            ).fetchall()
             for row in rows:
-                if normalize_issuer(dict(row)["issuer"]) == normalize_issuer(cert_issuer):
+                if normalize_issuer(row["issuer"]) == target_issuer_norm:
                     found_record = dict(row)
                     break
+            if found_record is not None:
+                excluded = (
+                    conn.execute(
+                        "SELECT 1 FROM record_exclusions "
+                        "WHERE serial_number = ? AND issuer = ? AND active = 1 "
+                        "AND (expires_at IS NULL OR expires_at > datetime('now'))",
+                        (found_record["serial_number"], found_record["issuer"]),
+                    ).fetchone()
+                    is not None
+                )
 
         if not found_record:
             return ValidationResult(
@@ -134,20 +149,25 @@ class CertValidator:
             return ValidationResult(
                 is_valid=False, error="Certificate AKI does not match the revoked record."
             )
-        with sqlite3.connect(self.data_manager.db_path) as conn:
-            excluded = conn.execute(
-                "SELECT 1 FROM record_exclusions WHERE serial_number=? AND issuer=? AND active=1 "
-                "AND (expires_at IS NULL OR expires_at > datetime('now'))",
-                (found_record["serial_number"], found_record["issuer"]),
-            ).fetchone()
         if excluded:
             return ValidationResult(
                 is_valid=False, error="Record is excluded from supplementation."
             )
 
+        cert_sig_verified = None
+        if self.ca_store is not None and len(self.ca_store):
+            sig_ok, _ca_fp = self.ca_store.verify_leaf_certificate(cert)
+            if sig_ok is False:
+                return ValidationResult(
+                    is_valid=False,
+                    error="Certificate signature could not be verified against CCADB issuing CA.",
+                )
+            if sig_ok is True:
+                cert_sig_verified = True
+
         # Extract key info
         try:
-            spki_hex, key_hash, alg, size = extract_cert_key_info(cert)
+            spki_hex, key_hash, spki_sha256, alg, size, ec_curve = extract_cert_key_details(cert)
         except Exception as e:
             return ValidationResult(
                 is_valid=False,
@@ -168,6 +188,8 @@ class CertValidator:
             issuer=found_record["issuer"],
             spki_hex=spki_hex,
             key_hash=key_hash,
+            spki_sha256=spki_sha256,
+            ec_curve=ec_curve,
             key_algorithm=alg,
             key_size=size,
             not_before=not_before,
@@ -175,6 +197,7 @@ class CertValidator:
             cert_sha256=cert.fingerprint(hashes.SHA256()).hex(),
             is_precert=is_precertificate(cert),
             validated_type=classify_validated_type(cert),
+            cert_sig_verified=cert_sig_verified,
         )
 
     def apply_submission(self, result: ValidationResult) -> bool:
@@ -191,6 +214,8 @@ class CertValidator:
                     info={
                         "publickey": result.spki_hex,
                         "key_hash": result.key_hash,
+                        "spki_sha256": result.spki_sha256,
+                        "ec_curve": result.ec_curve,
                         "key_algorithm": result.key_algorithm,
                         "key_size": result.key_size,
                         "notbefore": result.not_before,
@@ -198,6 +223,7 @@ class CertValidator:
                         "cert_sha256": result.cert_sha256,
                         "is_precert": result.is_precert,
                         "validated_type": result.validated_type,
+                        "cert_sig_verified": result.cert_sig_verified,
                     },
                 )
             ],

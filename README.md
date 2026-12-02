@@ -18,10 +18,10 @@ is distributed separately through [GitHub Releases](https://github.com/trustasia
 This dataset is a risk signal, not proof that a key is safe or compromised:
 
 - A Bloom Filter miss means only that the fingerprint is absent from that release.
-- A Bloom Filter hit can be a false positive and must be confirmed against the CSV or database.
+- A Bloom Filter hit can be a false positive and must be confirmed against the exact binary hash set, CSV, or database.
 - Source publication delays, inaccessible CRLs, missing certificates, and parsing limits can cause gaps.
-- CRL signatures and full certificate chains are not verified; DER identity checks do not authenticate sources.
-- Production users should record the release tag and SHA256 and retain independent controls.
+- Starting with Schema v4, newly retrieved CRLs and leaf certificates are cryptographically verified against CCADB CA certificates; pre-v4 legacy rows are marked `legacy_unverified` until backfilled from live CRLs.
+- Production users should record the release tag and SHA256, gate automated rejection on verified records, and retain independent controls.
 
 See [SECURITY.md](SECURITY.md) before using the data in a blocking control.
 
@@ -129,8 +129,11 @@ Useful phase commands:
 | `export` | Regenerate CSV, Bloom Filter, and metadata from SQLite. |
 | `prepare-release` | Create a verified and checksummed data-release directory. |
 | `restore-release` | Verify release checksums and atomically restore its SQLite database. |
-| `check <csr>` | Pre-screen one or more PEM CSRs against the local Bloom Filter. |
-| `validate-cert <cert>` | Validate a public certificate against an existing revoked record. |
+| `check <file>` | Screen CSRs, certificates, or public keys against the Bloom Filter or exact binary/SQLite stores. |
+| `validate-cert <cert>` | Validate a public certificate against an existing revoked record and CCADB CA signature. |
+| `backfill-evidence` | Backfill `spki_sha256`/curves, prune resolved `lookup_state`, and verify cached or live CRLs for historical records. |
+| `pack-evidence` | Pack staged verified CRL DERs into volume-capped ZIP bundles with JSON manifests. |
+| `archive-evidence` | Upload packed CRL evidence bundles to Internet Archive (monthly items, non-blocking). |
 | `doctor` | Check the local database, output directories, and optional sync dependencies. |
 | `stats` | Print database statistics as JSON. |
 | `analyze-misses` | Report revoked records that still lack public keys. |
@@ -206,6 +209,8 @@ Each immutable `data-vYYYY.MM.DD.HHMM` release and the rolling `data-latest` ali
 - `compromised_keys.db.zst`
 - `compromised_keys.csv.gz`
 - `compromised_keys.bf`
+- `compromised_spki_sha256.bin.zst`
+- `compromised_key_hashes.bin.zst`
 - `metadata.json`
 - `db-manifest.json`
 - `SHA256SUMS`
@@ -268,11 +273,15 @@ the initial database has been selected deliberately.
 
 ## Fingerprints
 
-- RSA: `SHA256` of the unsigned modulus bytes with leading zero bytes removed.
-- EC: `SHA256` of the unsigned public-point X coordinate bytes.
+- `spki_sha256` (recommended): `SHA256` of complete DER `SubjectPublicKeyInfo` (binds algorithm, exponent/parameters, and EC curve across RSA, EC, Ed25519, and Ed448).
+- `key_hash` (`dwk_blocklists` compatibility):
+  - RSA: `SHA256` of the unsigned modulus bytes with leading zero bytes removed.
+  - EC: `SHA256` of the unsigned public-point X coordinate bytes with leading zero bytes removed.
+  - Ed25519 / Ed448: `SHA256` of DER `SubjectPublicKeyInfo`.
 
-The CSV is the exact lookup source. The serialized `pybloom_live` Bloom Filter uses a
-target false-positive rate of 0.1%.
+The sorted binary hash sets (`compromised_spki_sha256.bin`, `compromised_key_hashes.bin`),
+CSV, and SQLite database provide zero-false-positive exact lookups. The serialized
+`pybloom_live` Bloom Filter uses a target false-positive rate of 0.1%.
 
 `check` examines all CSR inputs: exit 0 means all were unlisted, 1 means an input
 could not be checked, and 2 means at least one possible match (taking precedence over

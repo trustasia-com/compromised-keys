@@ -86,25 +86,39 @@ an independent publisher signature.
 
 Use the release as a pre-issuance risk control:
 
-1. Compute the project `key_hash` from the CSR public key.
-2. Test the hash against `compromised_keys.bf` for a fast negative result.
-3. Confirm every Bloom Filter hit against `key_hash` in the CSV or SQLite database
-   from the same immutable release.
-4. Apply the CA's documented policy to an exact match, normally rejecting issuance
-   or routing it to security review.
-5. Record the release tag, release digest, key hash, result, and policy action in the
-   issuance audit trail.
+1. Prefer `spki_sha256` (SHA-256 of DER SubjectPublicKeyInfo) for new integrations;
+   `key_hash` remains supported for `dwk_blocklists` compatibility.
+2. For zero-false-positive, cross-language screening without downloading the full CSV or
+   SQLite snapshot, decompress `compromised_spki_sha256.bin.zst` (or
+   `compromised_key_hashes.bin.zst`) and perform O(log N) binary search over its sorted
+   32-byte digests (or load them into a local hash set).
+3. Alternatively, test `key_hash` against `compromised_keys.bf` for a fast negative result
+   and confirm every Bloom Filter hit against the CSV or SQLite database from the same
+   immutable release.
+4. Inspect `crl_verification_status` and `cert_sig_verified` before applying automated
+   rejection policies: an exact match establishes dataset inclusion of a CA `keyCompromise`
+   revocation claim, and cryptographic authenticity when `crl_verification_status` is
+   `verified_ccadb_ca` / `verified_delegated_signer` and `cert_sig_verified = 1`. Route
+   `legacy_unverified` matches to security review unless independently verified.
+5. Record the release tag, release digest, `spki_sha256` / `key_hash`, verification status,
+   result, and policy action in the issuance audit trail.
 
-The fingerprint is not SHA-256 of SubjectPublicKeyInfo:
+Fingerprints supported by this project:
 
-- RSA: SHA-256 of unsigned modulus bytes after leading zero bytes are removed.
-- EC: SHA-256 of the unsigned public-point X coordinate bytes.
+- `spki_sha256` (recommended): SHA-256 of raw DER SubjectPublicKeyInfo (binds algorithm,
+  parameters/exponent, and EC curve across RSA, EC, Ed25519, and Ed448).
+- `key_hash` (`dwk_blocklists` compatibility):
+  - RSA: SHA-256 of unsigned modulus bytes after leading zero bytes are removed.
+  - EC: SHA-256 of the unsigned public-point X coordinate bytes after leading zero bytes
+    are removed (does not bind curve OID; confirm via `spki_sha256` or `public_key`).
+  - Ed25519 / Ed448: SHA-256 of DER SubjectPublicKeyInfo.
 
-`compromised-keys check request.csr` implements the project fingerprint and Bloom
-Filter check for integration tests and low-volume use. Exit code `0` means no Bloom
-Filter match, `2` means a possible match, and `1` means the CSR could not be checked.
-A possible match still requires exact confirmation. An unlisted key is not proof that
-the private key is safe, and unsupported key algorithms must not be treated as clean.
+`compromised-keys check` accepts CSRs, X.509 certificates, or PEM public keys. Pass
+`--exact-hashes compromised_spki_sha256.bin` or `--exact-db compromised_keys.db` for
+single-step zero-false-positive confirmation (and `--json` for automation). Exit code `0`
+means not listed, `2` means a match (or Bloom Filter possible match), and `1` means an
+input could not be checked. An unlisted key is not proof that the private key is safe, and
+unsupported key algorithms must not be treated as clean.
 
 For high-volume issuance, load the exact `key_hash` column into an indexed local store
 or service. Keep the Bloom Filter and exact data bound to the same release tag during

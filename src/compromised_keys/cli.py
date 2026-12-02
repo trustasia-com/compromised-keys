@@ -106,64 +106,217 @@ def cmd_ct_sync(args):
 
 
 def cmd_export(args):
-    """Export CSV and Bloom filter from existing database."""
+    """Export CSV, Bloom filter, and sorted binary exact-hash files from existing database."""
     setup_logging(args.verbose, args.quiet)
     from compromised_keys.data_manager import DataManager
     from compromised_keys.exporter import Exporter
 
     dm = DataManager()
     exporter = Exporter()
-    keys = dm.get_all_compromised_keys()
-    version = exporter.export_all(keys)
-    print(f"Exported {len(keys)} keys. Version: {version}")
+    version = exporter.export_all(dm.iter_all_compromised_keys())
+    stats = dm.get_db_stats()
+    print(f"Exported {stats['total_with_public_key']} keys. Version: {version}")
+
+
+def _extract_public_key_from_input(raw_bytes: bytes):
+    """Load public key from a PEM CSR, PEM/DER X.509 certificate, or PEM public key."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    if (
+        b"-----BEGIN CERTIFICATE REQUEST-----" in raw_bytes
+        or b"-----BEGIN NEW CERTIFICATE REQUEST-----" in raw_bytes
+    ):
+        csr = x509.load_pem_x509_csr(raw_bytes)
+        if not csr.is_signature_valid:
+            raise ValueError("CSR signature is invalid")
+        return csr.public_key()
+    if b"-----BEGIN CERTIFICATE-----" in raw_bytes:
+        return x509.load_pem_x509_certificate(raw_bytes).public_key()
+    if b"-----BEGIN PUBLIC KEY-----" in raw_bytes or b"-----BEGIN RSA PUBLIC KEY-----" in raw_bytes:
+        return serialization.load_pem_public_key(raw_bytes)
+    try:
+        return x509.load_der_x509_certificate(raw_bytes).public_key()
+    except ValueError:
+        csr = x509.load_der_x509_csr(raw_bytes)
+        if not csr.is_signature_valid:
+            raise ValueError("CSR signature is invalid") from None
+        return csr.public_key()
 
 
 def cmd_check(args):
-    """Check a CSR file against the Bloom filter blacklist."""
+    """Check CSR, certificate, or public key files against Bloom filter or exact stores."""
     setup_logging(args.verbose, args.quiet)
-    from cryptography import x509
+    import json
+
     from pybloom_live import BloomFilter
 
     from compromised_keys import config
-    from compromised_keys.crypto_utils import compute_key_hash_from_public_key
+    from compromised_keys.crypto_utils import (
+        compute_key_hash_from_public_key,
+        compute_spki_sha256_from_public_key,
+    )
+    from compromised_keys.exporter import binary_hash_contains
 
-    bf_path = os.path.join(config.DATA_DIR, "compromised_keys.bf")
-    if not os.path.exists(bf_path):
-        print(f"Error: Bloom filter not found at {bf_path}", file=sys.stderr)
-        print("Run 'compromised-keys sync' or 'compromised-keys export' first.")
+    exact_hashes = getattr(args, "exact_hashes", "") or ""
+    exact_db = getattr(args, "exact_db", "") or ""
+    as_json = bool(getattr(args, "json", False))
+
+    bf = None
+    if not exact_hashes and not exact_db:
+        bf_path = os.path.join(config.DATA_DIR, "compromised_keys.bf")
+        if not os.path.exists(bf_path):
+            print(f"Error: Bloom filter not found at {bf_path}", file=sys.stderr)
+            print("Run 'compromised-keys sync' or 'compromised-keys export' first.")
+            sys.exit(1)
+        with open(bf_path, "rb") as f:
+            bf = BloomFilter.fromfile(f)
+
+    if exact_hashes and not os.path.isfile(exact_hashes):
+        print(f"Error: Exact hash file not found at {exact_hashes}", file=sys.stderr)
         sys.exit(1)
-
-    with open(bf_path, "rb") as f:
-        bf = BloomFilter.fromfile(f)
+    if exact_db and not os.path.isfile(exact_db):
+        print(f"Error: Exact database not found at {exact_db}", file=sys.stderr)
+        sys.exit(1)
 
     matched = False
     failed = False
-    for csr_path in args.csr_files:
-        if not os.path.exists(csr_path):
-            print(f"ERROR: {csr_path} (file not found)", file=sys.stderr)
+    json_results = []
+
+    def _emit(entry: dict, text: str, *, is_error: bool = False) -> None:
+        if as_json:
+            json_results.append(entry)
+        else:
+            print(text, file=sys.stderr if is_error else sys.stdout)
+
+    for input_path in args.csr_files:
+        if not os.path.exists(input_path):
             failed = True
+            _emit(
+                {"file": input_path, "status": "error", "error": "file not found"},
+                f"ERROR: {input_path} (file not found)",
+                is_error=True,
+            )
             continue
 
         try:
-            with open(csr_path, "rb") as f:
-                csr_data = f.read()
+            with open(input_path, "rb") as f:
+                raw_data = f.read()
 
-            csr = x509.load_pem_x509_csr(csr_data)
-            if not csr.is_signature_valid:
-                raise ValueError("CSR signature is invalid")
-            fp, _algorithm, _size = compute_key_hash_from_public_key(csr.public_key())
+            pub = _extract_public_key_from_input(raw_data)
+            fp, algorithm, key_size = compute_key_hash_from_public_key(pub)
+            spki_sha256 = compute_spki_sha256_from_public_key(pub)
             if not fp:
                 raise ValueError("Unsupported key type")
 
-            if fp in bf:
-                print(f"POSSIBLE MATCH: {csr_path}; confirm against same-version CSV (hash: {fp})")
+            if exact_db:
+                uri = Path(exact_db).resolve().as_uri() + "?mode=ro"
+                with sqlite3.connect(uri, uri=True) as conn:
+                    conn.row_factory = sqlite3.Row
+                    rows = [
+                        dict(row)
+                        for row in conn.execute(
+                            """
+                            SELECT serial_number, issuer, revocation_date,
+                                   key_hash, spki_sha256, crl_verification_status,
+                                   cert_sig_verified, evidence_crl_sha256
+                            FROM revoked_certs
+                            WHERE cleaned_at IS NULL
+                              AND (spki_sha256 = ? OR key_hash = ?)
+                            LIMIT 10
+                            """,
+                            (spki_sha256, fp),
+                        ).fetchall()
+                    ]
+                if rows:
+                    matched = True
+                    verified = any(
+                        r.get("crl_verification_status")
+                        in ("verified_ccadb_ca", "verified_delegated_signer")
+                        for r in rows
+                    )
+                    _emit(
+                        {
+                            "file": input_path,
+                            "status": "exact_match",
+                            "key_hash": fp,
+                            "spki_sha256": spki_sha256,
+                            "algorithm": algorithm,
+                            "key_size": key_size,
+                            "matches": rows,
+                        },
+                        f"EXACT MATCH: {input_path} (key_hash: {fp}, spki_sha256: {spki_sha256}, "
+                        f"records: {len(rows)}, crl_verified: {verified})",
+                    )
+                else:
+                    _emit(
+                        {
+                            "file": input_path,
+                            "status": "not_listed",
+                            "key_hash": fp,
+                            "spki_sha256": spki_sha256,
+                        },
+                        f"NOT LISTED: {input_path} (hash: {fp}, spki_sha256: {spki_sha256})",
+                    )
+            elif exact_hashes:
+                hit_spki = binary_hash_contains(exact_hashes, spki_sha256)
+                hit_key = False if hit_spki else binary_hash_contains(exact_hashes, fp)
+                if hit_spki or hit_key:
+                    matched = True
+                    match_kind = "spki_sha256" if hit_spki else "key_hash"
+                    _emit(
+                        {
+                            "file": input_path,
+                            "status": "exact_match",
+                            "matched_by": match_kind,
+                            "key_hash": fp,
+                            "spki_sha256": spki_sha256,
+                        },
+                        f"EXACT MATCH ({match_kind}): {input_path} "
+                        f"(key_hash: {fp}, spki_sha256: {spki_sha256})",
+                    )
+                else:
+                    _emit(
+                        {
+                            "file": input_path,
+                            "status": "not_listed",
+                            "key_hash": fp,
+                            "spki_sha256": spki_sha256,
+                        },
+                        f"NOT LISTED: {input_path} (hash: {fp}, spki_sha256: {spki_sha256})",
+                    )
+            elif fp in bf:
                 matched = True
+                _emit(
+                    {
+                        "file": input_path,
+                        "status": "possible_match",
+                        "key_hash": fp,
+                        "spki_sha256": spki_sha256,
+                    },
+                    f"POSSIBLE MATCH: {input_path}; confirm against same-version CSV (hash: {fp})",
+                )
             else:
-                print(f"NOT LISTED: {csr_path} (hash: {fp})")
+                _emit(
+                    {
+                        "file": input_path,
+                        "status": "not_listed",
+                        "key_hash": fp,
+                        "spki_sha256": spki_sha256,
+                    },
+                    f"NOT LISTED: {input_path} (hash: {fp})",
+                )
 
         except Exception as e:
             failed = True
-            print(f"ERROR: {csr_path}: {e}", file=sys.stderr)
+            _emit(
+                {"file": input_path, "status": "error", "error": str(e)},
+                f"ERROR: {input_path}: {e}",
+                is_error=True,
+            )
+
+    if as_json:
+        print(json.dumps(json_results, indent=2))
     if matched or failed:
         sys.exit(2 if matched else 1)
 
@@ -439,6 +592,42 @@ def cmd_analyze_misses(args):
         )
         out["top_issuers"] = [dict(r) for r in cur.fetchall()]
 
+        cur.execute(
+            """
+            SELECT COALESCE(crl_verification_status, 'legacy_unverified') AS status, count(*) AS n
+            FROM revoked_certs
+            WHERE public_key IS NULL AND cleaned_at IS NULL
+            GROUP BY status ORDER BY n DESC
+            """
+        )
+        out["by_crl_verification_status"] = [dict(r) for r in cur.fetchall()]
+
+        # Classify missing records by CCADB CA capability profile (TLS-only vs multi-purpose).
+        from compromised_keys.crypto_utils import normalize_issuer
+
+        ca_profiles = {}
+        for row in cur.execute(
+            "SELECT normalized_subject, tls_capable, smime_capable, code_signing_capable "
+            "FROM ca_certificates WHERE normalized_subject IS NOT NULL AND normalized_subject != ''"
+        ).fetchall():
+            norm_sub = row["normalized_subject"]
+            is_multi = bool(row["smime_capable"]) or bool(row["code_signing_capable"])
+            if norm_sub not in ca_profiles or is_multi:
+                ca_profiles[norm_sub] = "multipurpose_non_tls_ca" if is_multi else "tls_only_ca"
+
+        profile_counts = {"multipurpose_non_tls_ca": 0, "tls_only_ca": 0, "unknown_ca": 0}
+        for row in cur.execute(
+            """
+            SELECT issuer, count(*) AS n
+            FROM revoked_certs
+            WHERE public_key IS NULL AND cleaned_at IS NULL
+            GROUP BY issuer
+            """
+        ).fetchall():
+            profile = ca_profiles.get(normalize_issuer(row["issuer"]), "unknown_ca")
+            profile_counts[profile] += row["n"]
+        out["by_ca_profile"] = profile_counts
+
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
@@ -506,6 +695,91 @@ def cmd_restore_release(args):
 
     manifest = restore_release(Path(args.asset_dir), Path(args.output))
     print(json.dumps(manifest, indent=2, sort_keys=True))
+
+
+def cmd_backfill_evidence(args):
+    """Backfill SPKI hashes, prune resolved lookup_state, and upgrade historical CRL evidence."""
+    setup_logging(args.verbose, args.quiet)
+    import json
+
+    from compromised_keys import config
+    from compromised_keys.data_manager import DataManager
+    from compromised_keys.main import CompromisedKeysManager, backfill_from_cached_crls
+
+    dm = DataManager()
+    summary = {"spki_backfill": dm.backfill_spki_metadata()}
+    if not args.keep_lookup_state:
+        summary["lookup_state_pruned"] = dm.prune_resolved_lookup_state()
+
+    if args.from_cache:
+        summary["cache_crl_backfill"] = backfill_from_cached_crls(
+            dm,
+            cache_dir=args.cache_dir or "",
+            evidence_dir=args.evidence_dir or "",
+        )
+
+    if args.live_crls:
+        manager = CompromisedKeysManager(evidence_dir=args.evidence_dir or config.EVIDENCE_DIR)
+        summary["live_crl_backfill"] = asyncio.run(
+            manager.crl_sync_only(force_backfill_evidence=True)
+        )
+
+    summary["db_stats"] = dm.get_db_stats()
+    print(json.dumps(summary, indent=2, sort_keys=True))
+
+
+def cmd_pack_evidence(args):
+    """Pack staged verified CRL evidence into volume-capped ZIP bundles with manifests."""
+    setup_logging(args.verbose, args.quiet)
+    import json
+
+    from compromised_keys.data_manager import DataManager
+    from compromised_keys.evidence_archive import pack_evidence_bundles
+
+    dm = DataManager()
+    manifests = pack_evidence_bundles(
+        dm,
+        evidence_dir=args.evidence_dir or "",
+        date_label=args.date or "",
+        max_bundle_bytes=args.max_bytes or 0,
+        remove_staged=args.remove_staged,
+    )
+    print(
+        json.dumps(
+            {
+                "bundles_created": len(manifests),
+                "bundles": [
+                    {
+                        "bundle": m["bundle"],
+                        "crl_count": m["crl_count"],
+                        "bundle_size_bytes": m["bundle_size_bytes"],
+                        "bundle_sha256": m["bundle_sha256"],
+                    }
+                    for m in manifests
+                ],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+
+
+def cmd_archive_evidence(args):
+    """Upload packed CRL evidence bundles to Internet Archive (asynchronous / non-blocking)."""
+    setup_logging(args.verbose, args.quiet)
+    import json
+
+    from compromised_keys.data_manager import DataManager
+    from compromised_keys.evidence_archive import upload_evidence_to_internet_archive
+
+    dm = DataManager()
+    result = upload_evidence_to_internet_archive(
+        dm,
+        evidence_dir=args.evidence_dir or "",
+        item_prefix=args.item_prefix or "",
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
 
 
 def build_parser():
@@ -589,8 +863,21 @@ def build_parser():
     p_exp.set_defaults(func=cmd_export)
 
     # check
-    p_check = subparsers.add_parser("check", help="Check CSR files against blacklist")
-    p_check.add_argument("csr_files", nargs="+", help="CSR file paths to check")
+    p_check = subparsers.add_parser(
+        "check", help="Check CSR, certificate, or public key files against blacklist"
+    )
+    p_check.add_argument("csr_files", nargs="+", help="CSR, certificate, or public key file paths")
+    p_check.add_argument(
+        "--exact-hashes",
+        default="",
+        help="Path to sorted binary hash file (compromised_spki_sha256.bin or compromised_key_hashes.bin) for zero-FP lookup",
+    )
+    p_check.add_argument(
+        "--exact-db",
+        default="",
+        help="Path to SQLite database for exact confirmation with verification metadata",
+    )
+    p_check.add_argument("--json", action="store_true", help="Emit JSON output")
     p_check.add_argument("-v", "--verbose", action="store_true")
     p_check.add_argument("-q", "--quiet", action="store_true")
     p_check.set_defaults(func=cmd_check)
@@ -713,6 +1000,63 @@ def build_parser():
     p_restore.add_argument("-q", "--quiet", action="store_true")
     p_restore.set_defaults(func=cmd_restore_release)
 
+    # backfill-evidence
+    p_backfill = subparsers.add_parser(
+        "backfill-evidence",
+        help="Backfill SPKI metadata, prune resolved lookup_state, and verify historical CRL evidence",
+    )
+    p_backfill.add_argument(
+        "--from-cache",
+        action="store_true",
+        help="Verify cached CRLs in CACHE_DIR against CCADB CA certificates and upgrade historical records",
+    )
+    p_backfill.add_argument(
+        "--live-crls",
+        action="store_true",
+        help="Re-verify all live CCADB CRLs to backfill cryptographic evidence for still-listed historical records",
+    )
+    p_backfill.add_argument("--cache-dir", default="")
+    p_backfill.add_argument("--evidence-dir", default="")
+    p_backfill.add_argument(
+        "--keep-lookup-state",
+        action="store_true",
+        help="Skip pruning resolved lookup_state rows",
+    )
+    p_backfill.add_argument("-v", "--verbose", action="store_true")
+    p_backfill.add_argument("-q", "--quiet", action="store_true")
+    p_backfill.set_defaults(func=cmd_backfill_evidence)
+
+    # pack-evidence
+    p_pack = subparsers.add_parser(
+        "pack-evidence",
+        help="Pack staged verified CRL evidence into volume-capped ZIP bundles with manifests",
+    )
+    p_pack.add_argument("--evidence-dir", default="")
+    p_pack.add_argument("--date", default="", help="Override YYYY-MM-DD date label")
+    p_pack.add_argument(
+        "--max-bytes", type=int, default=0, help="Max uncompressed bytes per ZIP volume"
+    )
+    p_pack.add_argument(
+        "--remove-staged",
+        action="store_true",
+        help="Remove staged raw CRL files after bundle verification",
+    )
+    p_pack.add_argument("-v", "--verbose", action="store_true")
+    p_pack.add_argument("-q", "--quiet", action="store_true")
+    p_pack.set_defaults(func=cmd_pack_evidence)
+
+    # archive-evidence
+    p_arch = subparsers.add_parser(
+        "archive-evidence",
+        help="Upload packed CRL evidence bundles to Internet Archive (monthly items)",
+    )
+    p_arch.add_argument("--evidence-dir", default="")
+    p_arch.add_argument("--item-prefix", default="")
+    p_arch.add_argument("--dry-run", action="store_true", help="Plan uploads without calling IA")
+    p_arch.add_argument("-v", "--verbose", action="store_true")
+    p_arch.add_argument("-q", "--quiet", action="store_true")
+    p_arch.set_defaults(func=cmd_archive_evidence)
+
     return parser
 
 
@@ -739,6 +1083,9 @@ def main(argv=None):
         "validate-cert",
         "prepare-release",
         "restore-release",
+        "backfill-evidence",
+        "pack-evidence",
+        "archive-evidence",
     }
     if args.command not in write_commands:
         args.func(args)

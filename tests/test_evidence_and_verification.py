@@ -1,0 +1,628 @@
+"""Tests for Schema v4 migration, cryptographic CRL/leaf verification, backfill, and IA archival."""
+
+import asyncio
+import hashlib
+import json
+import sqlite3
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.x509.oid import NameOID
+
+from compromised_keys import cli
+from compromised_keys.ca_store import CATrustStore, build_ca_certificate_records
+from compromised_keys.cert_validator import CertValidator
+from compromised_keys.crypto_utils import (
+    compute_key_hash_from_public_key,
+    compute_spki_sha256_from_public_key,
+)
+from compromised_keys.data_manager import SCHEMA_VERSION, DataManager
+from compromised_keys.downloader import Downloader
+from compromised_keys.evidence_archive import (
+    pack_evidence_bundles,
+    upload_evidence_to_internet_archive,
+)
+from compromised_keys.exporter import Exporter, binary_hash_contains
+from compromised_keys.main import CompromisedKeysManager
+from compromised_keys.parser import CCADBScope
+
+
+def _build_pki():
+    """Generate Root CA -> Intermediate CA (with cRLSign) -> Leaf cert + signed CRL."""
+    now = datetime.now(timezone.utc)
+    root_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    root_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test Root CA")])
+    root_cert = (
+        x509.CertificateBuilder()
+        .subject_name(root_name)
+        .issuer_name(root_name)
+        .public_key(root_key.public_key())
+        .serial_number(100)
+        .not_valid_before(now - timedelta(days=365))
+        .not_valid_after(now + timedelta(days=3650))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(root_key.public_key()), False)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(root_key, hashes.SHA256())
+    )
+
+    inter_key = ec.generate_private_key(ec.SECP256R1())
+    inter_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test TLS Intermediate CA")])
+    inter_ski = x509.SubjectKeyIdentifier.from_public_key(inter_key.public_key())
+    inter_cert = (
+        x509.CertificateBuilder()
+        .subject_name(inter_name)
+        .issuer_name(root_name)
+        .public_key(inter_key.public_key())
+        .serial_number(200)
+        .not_valid_before(now - timedelta(days=180))
+        .not_valid_after(now + timedelta(days=1800))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(inter_ski, False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(root_key.public_key()), False
+        )
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(root_key, hashes.SHA256())
+    )
+
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    leaf_serial = 0x1234ABCD
+    leaf_cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "leaf.example.test")]))
+        .issuer_name(inter_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(leaf_serial)
+        .not_valid_before(now - timedelta(days=10))
+        .not_valid_after(now + timedelta(days=80))
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(inter_key.public_key()), False
+        )
+        .sign(inter_key, hashes.SHA256())
+    )
+
+    revoked_entry = (
+        x509.RevokedCertificateBuilder()
+        .serial_number(leaf_serial)
+        .revocation_date(now - timedelta(days=1))
+        .add_extension(x509.CRLReason(x509.ReasonFlags.key_compromise), False)
+        .build()
+    )
+    crl = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(inter_name)
+        .last_update(now - timedelta(hours=1))
+        .next_update(now + timedelta(days=7))
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(inter_key.public_key()), False
+        )
+        .add_extension(x509.CRLNumber(42), False)
+        .add_revoked_certificate(revoked_entry)
+        .sign(inter_key, hashes.SHA256())
+    )
+
+    return {
+        "root_key": root_key,
+        "root_cert": root_cert,
+        "inter_key": inter_key,
+        "inter_cert": inter_cert,
+        "leaf_key": leaf_key,
+        "leaf_cert": leaf_cert,
+        "leaf_serial_hex": format(leaf_serial, "x").lower(),
+        "crl": crl,
+        "crl_der": crl.public_bytes(serialization.Encoding.DER),
+    }
+
+
+def _create_legacy_v3_db(path, leaf_cert):
+    """Create a realistic Schema v3 database containing historical rows."""
+    spki_der = leaf_cert.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    key_hash, alg, size = compute_key_hash_from_public_key(leaf_cert.public_key())
+    with sqlite3.connect(path) as conn:
+        conn.execute("""
+            CREATE TABLE revoked_certs (
+                serial_number TEXT NOT NULL CHECK (serial_number != ''),
+                issuer TEXT NOT NULL CHECK (issuer != ''),
+                revocation_date TEXT,
+                authority_key_identifier TEXT,
+                aki_source TEXT,
+                public_key TEXT,
+                key_hash TEXT,
+                is_precert INTEGER CHECK (is_precert IN (0, 1)),
+                key_algorithm TEXT,
+                key_size INTEGER,
+                validated_type TEXT CHECK (validated_type IN ('DV', 'OV', 'IV', 'EV')),
+                notbefore TEXT,
+                notafter TEXT,
+                cert_sha256 TEXT,
+                public_key_source TEXT,
+                public_key_obtained_at TEXT,
+                cleaned_at TEXT,
+                cleanup_reason TEXT,
+                PRIMARY KEY (serial_number, issuer)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE crl_status (
+                url TEXT NOT NULL PRIMARY KEY,
+                last_hash TEXT,
+                last_update TEXT,
+                parsed_hash TEXT,
+                download_status INTEGER,
+                consecutive_failures INTEGER DEFAULT 0,
+                last_error TEXT,
+                last_failure_at TEXT,
+                first_failure_at TEXT,
+                ccadb_record_id TEXT,
+                ca_owner TEXT,
+                certificate_name TEXT,
+                sha256_fp TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE lookup_state (
+                serial_number TEXT NOT NULL,
+                issuer TEXT NOT NULL,
+                source TEXT NOT NULL,
+                last_outcome TEXT,
+                consecutive_misses INTEGER NOT NULL DEFAULT 0,
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                last_attempt_at TEXT,
+                last_completed_at TEXT,
+                next_retry_after TEXT,
+                last_status_code INTEGER,
+                last_error_class TEXT,
+                PRIMARY KEY (serial_number, issuer, source)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE record_exclusions (
+                serial_number TEXT NOT NULL,
+                issuer TEXT NOT NULL,
+                reason_code TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                active INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (serial_number, issuer)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE sync_runs (
+                run_id TEXT NOT NULL PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                release_status TEXT,
+                report_json TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE source_runs (
+                run_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                stats_json TEXT NOT NULL,
+                circuit_reason TEXT,
+                PRIMARY KEY (run_id, source)
+            )
+        """)
+        serial_hex = format(leaf_cert.serial_number, "x").lower()
+        issuer = leaf_cert.issuer.rfc4514_string()
+        conn.execute(
+            """
+            INSERT INTO revoked_certs (
+                serial_number, issuer, revocation_date, public_key, key_hash,
+                key_algorithm, key_size, public_key_source
+            ) VALUES (?, ?, '2025-05-01T00:00:00+00:00', ?, ?, ?, ?, 'legacy')
+            """,
+            (serial_hex, issuer, spki_der.hex(), key_hash, alg, size),
+        )
+        conn.execute(
+            """
+            INSERT INTO lookup_state (serial_number, issuer, source, last_outcome)
+            VALUES (?, ?, 'operator_ct', 'found')
+            """,
+            (serial_hex, issuer),
+        )
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
+
+
+def test_lossless_v3_to_v4_migration_spki_backfill_and_prune(tmp_path):
+    pki = _build_pki()
+    db_path = tmp_path / "legacy_v3.db"
+    _create_legacy_v3_db(db_path, pki["leaf_cert"])
+
+    dm = DataManager(str(db_path))
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+    serial_hex = pki["leaf_serial_hex"]
+    issuer = pki["leaf_cert"].issuer.rfc4514_string()
+    rec = dm.get_record_by_serial_and_issuer(serial_hex, issuer)
+    assert rec["crl_verification_status"] == "legacy_unverified"
+    assert rec["first_revocation_date"] == "2025-05-01T00:00:00+00:00"
+    assert rec["first_observed_at"] is None  # Honest: not falsely backdated to migration time!
+
+    backfill = dm.backfill_spki_metadata()
+    assert backfill == {"updated": 1, "failed": 0}
+    rec = dm.get_record_by_serial_and_issuer(serial_hex, issuer)
+    assert rec["spki_sha256"] == compute_spki_sha256_from_public_key(pki["leaf_cert"].public_key())
+    assert rec["ec_curve"] == "secp256r1"
+
+    pruned = dm.prune_resolved_lookup_state()
+    assert pruned == 1
+    assert dm.get_lookup_state(serial_hex, issuer, "operator_ct") is None
+
+
+def test_ca_store_verifies_crl_chain_and_rejects_forged_crl_and_leaf():
+    pki = _build_pki()
+    root_fp = pki["root_cert"].fingerprint(hashes.SHA256()).hex()
+    inter_fp = pki["inter_cert"].fingerprint(hashes.SHA256()).hex()
+    records = build_ca_certificate_records(
+        [
+            {
+                "SHA-256 Fingerprint": root_fp,
+                "Certificate Record Type": "Root Certificate",
+                "Mozilla Status": "Included",
+                "CA Owner": "Test CA",
+            },
+            {
+                "SHA-256 Fingerprint": inter_fp,
+                "Parent SHA-256 Fingerprint": root_fp,
+                "Certificate Record Type": "Intermediate Certificate",
+                "TLS Capable": "True",
+                "CA Owner": "Test CA",
+            },
+        ],
+        {
+            root_fp: pki["root_cert"].public_bytes(serialization.Encoding.DER),
+            inter_fp: pki["inter_cert"].public_bytes(serialization.Encoding.DER),
+        },
+    )
+    store = CATrustStore.from_der_records(records)
+
+    res = store.verify_crl(pki["crl"], expected_ca_sha256=inter_fp)
+    assert res.verified is True
+    assert res.status == "verified_ccadb_ca"
+    assert res.ca_cert_sha256 == inter_fp
+    assert res.chain_trusted is True
+    assert res.crl_number == "42"
+
+    # Forged CRL signed by attacker key claiming the same issuer & AKI must fail!
+    attacker_key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.now(timezone.utc)
+    forged_crl = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(pki["inter_cert"].subject)
+        .last_update(now)
+        .next_update(now + timedelta(days=1))
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(pki["inter_key"].public_key()),
+            False,
+        )
+        .sign(attacker_key, hashes.SHA256())
+    )
+    forged_res = store.verify_crl(forged_crl, expected_ca_sha256=inter_fp)
+    assert forged_res.verified is False
+    assert forged_res.status == "invalid_signature"
+
+    # Genuine leaf cert verifies; forged self-signed leaf with matching issuer/AKI fails!
+    sig_ok, signer_fp = store.verify_leaf_certificate(pki["leaf_cert"])
+    assert sig_ok is True
+    assert signer_fp == inter_fp
+
+    forged_leaf = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "victim.test")]))
+        .issuer_name(pki["inter_cert"].subject)
+        .public_key(attacker_key.public_key())
+        .serial_number(pki["leaf_cert"].serial_number)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(pki["inter_key"].public_key()),
+            False,
+        )
+        .sign(attacker_key, hashes.SHA256())
+    )
+    forged_leaf_ok, _ = store.verify_leaf_certificate(forged_leaf)
+    assert forged_leaf_ok is False
+
+
+def test_cert_validator_blocks_forged_leaf_signature(tmp_path):
+    pki = _build_pki()
+    dm = DataManager(str(tmp_path / "val.db"))
+    inter_fp = pki["inter_cert"].fingerprint(hashes.SHA256()).hex()
+    dm.upsert_ca_certificates(
+        [
+            {
+                "sha256_fp": inter_fp,
+                "record_type": "Intermediate Certificate",
+                "subject_dn": pki["inter_cert"].subject.rfc4514_string(),
+                "normalized_subject": "",
+                "cert_der": pki["inter_cert"].public_bytes(serialization.Encoding.DER),
+            }
+        ]
+    )
+    dm.save_revoked_certs(
+        [
+            {
+                "serial_number": pki["leaf_serial_hex"],
+                "issuer": pki["inter_cert"].subject.rfc4514_string(),
+                "revocation_date": datetime.now(timezone.utc).isoformat(),
+            }
+        ]
+    )
+
+    validator = CertValidator(data_manager=dm)
+    attacker_key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.now(timezone.utc)
+    forged = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "forged.test")]))
+        .issuer_name(pki["inter_cert"].subject)
+        .public_key(attacker_key.public_key())
+        .serial_number(pki["leaf_cert"].serial_number)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=10))
+        .sign(attacker_key, hashes.SHA256())
+    )
+    bad = validator.validate_submission(forged.public_bytes(serialization.Encoding.DER))
+    assert bad.is_valid is False
+    assert "signature" in bad.error.lower()
+
+    good = validator.validate_submission(pki["leaf_cert"].public_bytes(serialization.Encoding.DER))
+    assert good.is_valid is True
+    assert good.cert_sig_verified is True
+    assert good.ec_curve == "secp256r1"
+    assert good.spki_sha256 == compute_spki_sha256_from_public_key(pki["leaf_cert"].public_key())
+
+
+async def test_live_crl_backfills_legacy_record_and_archives_evidence(tmp_path, monkeypatch):
+    pki = _build_pki()
+    db_path = tmp_path / "backfill.db"
+    _create_legacy_v3_db(db_path, pki["leaf_cert"])
+    dm = DataManager(str(db_path))
+
+    root_fp = pki["root_cert"].fingerprint(hashes.SHA256()).hex()
+    inter_fp = pki["inter_cert"].fingerprint(hashes.SHA256()).hex()
+    ca_records = build_ca_certificate_records(
+        [
+            {
+                "SHA-256 Fingerprint": root_fp,
+                "Certificate Record Type": "Root Certificate",
+                "Mozilla Status": "Included",
+            },
+            {
+                "SHA-256 Fingerprint": inter_fp,
+                "Parent SHA-256 Fingerprint": root_fp,
+                "Certificate Record Type": "Intermediate Certificate",
+                "TLS Capable": "True",
+            },
+        ],
+        {
+            root_fp: pki["root_cert"].public_bytes(serialization.Encoding.DER),
+            inter_fp: pki["inter_cert"].public_bytes(serialization.Encoding.DER),
+        },
+    )
+    dm.upsert_ca_certificates(ca_records)
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    evidence_dir = tmp_path / "evidence"
+    url = "https://ca.example.test/inter.crl"
+    url_hash = hashlib.sha256(url.encode()).hexdigest()
+    crl_path = cache_dir / f"crl_{url_hash}.crl"
+    crl_path.write_bytes(pki["crl_der"])
+    crl_sha = hashlib.sha256(pki["crl_der"]).hexdigest()
+    dm.record_crl_success(url, crl_sha)
+
+    manager = CompromisedKeysManager.__new__(CompromisedKeysManager)
+    manager.data_manager = dm
+    manager.downloader = Downloader(cache_dir=str(cache_dir), data_manager=dm)
+    manager.evidence_dir = str(evidence_dir)
+    monkeypatch.setattr(manager.downloader, "download_ccadb_records", lambda: "ccadb.csv")
+    monkeypatch.setattr(manager, "_sync_ca_trust_store", lambda _p: len(ca_records))
+
+    async def fake_download(_groups, force_reparse=False):
+        return [(str(crl_path), True)]
+
+    monkeypatch.setattr(manager.downloader, "download_crl_groups", fake_download)
+    monkeypatch.setattr("compromised_keys.main.ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(
+        "compromised_keys.main.CCADBParser.load_intermediate_scope",
+        lambda _path: CCADBScope(1, 1, [{"url": url, "urls": [url], "sha256_fp": inter_fp}]),
+    )
+
+    stats = await manager.crl_sync_only(force_backfill_evidence=True)
+    assert stats["crl_verified_count"] == 1
+    assert stats["evidence_backfilled"] == 1
+    assert stats["crl_evidence_captured"] == 1
+    assert stats["crl_signature_rejected"] == 0
+
+    rec = dm.get_record_by_serial_and_issuer(
+        pki["leaf_serial_hex"], pki["inter_cert"].subject.rfc4514_string()
+    )
+    assert rec["crl_verification_status"] == "verified_ccadb_ca"
+    assert rec["evidence_crl_sha256"] == crl_sha
+    assert rec["evidence_ca_cert_sha256"] == inter_fp
+    assert rec["evidence_crl_number"] == "42"
+    assert rec["first_revocation_date"] == "2025-05-01T00:00:00+00:00"
+
+    # Pack into ZIP bundle and dry-run + mocked IA upload!
+    manifests = pack_evidence_bundles(dm, str(evidence_dir), date_label="2026-12-02")
+    assert len(manifests) == 1
+    assert manifests[0]["crl_count"] == 1
+    bundle_zip = evidence_dir / "bundles" / manifests[0]["bundle"]
+    with zipfile.ZipFile(bundle_zip) as zf:
+        member = f"{crl_sha[:2]}/{crl_sha}.crl"
+        assert zf.read(member) == pki["crl_der"]
+
+    uploaded_calls = []
+
+    class _FakeResp:
+        status_code = 200
+        text = "ok"
+
+    class _FakeIASession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
+        def put(self, put_url, data, headers, timeout):
+            uploaded_calls.append((put_url, headers))
+            return _FakeResp()
+
+    monkeypatch.setattr(
+        "compromised_keys.evidence_archive.requests.Session", lambda: _FakeIASession()
+    )
+    ia_summary = upload_evidence_to_internet_archive(
+        dm,
+        str(evidence_dir),
+        item_prefix="test-evidence",
+        access_key="ak",
+        secret_key="sk",
+    )
+    assert ia_summary["uploaded_bundles"] == 1
+    assert ia_summary["updated_records"] == 1
+    assert len(uploaded_calls) == 2
+    assert uploaded_calls[0][1]["x-archive-queue-derive"] == "0"
+    assert uploaded_calls[0][1]["Authorization"] == "LOW ak:sk"
+    with sqlite3.connect(db_path) as conn:
+        uri = conn.execute(
+            "SELECT archive_uri FROM crl_evidence WHERE crl_sha256 = ?", (crl_sha,)
+        ).fetchone()[0]
+    assert uri == (
+        f"https://archive.org/download/test-evidence-2026-12/"
+        f"evidence-2026-12-02-part01.zip/{crl_sha[:2]}/{crl_sha}.crl"
+    )
+
+
+def test_ed25519_fingerprint_binary_hash_lookup_and_cli_check(tmp_path, capsys):
+    ed_key = ed25519.Ed25519PrivateKey.generate()
+    pub = ed_key.public_key()
+    key_hash, alg, size = compute_key_hash_from_public_key(pub)
+    spki_sha = compute_spki_sha256_from_public_key(pub)
+    assert alg == "Ed25519"
+    assert size == 256
+    assert key_hash == spki_sha
+
+    out_dir = tmp_path / "export"
+    exp = Exporter(str(out_dir))
+    exp.export_all([{"serial_number": "01", "key_hash": key_hash, "spki_sha256": spki_sha}])
+    assert binary_hash_contains(exp.spki_hashes_bin_path, spki_sha) is True
+    assert binary_hash_contains(exp.spki_hashes_bin_path, "0" * 64) is False
+
+    pub_pem = tmp_path / "ed25519.pub.pem"
+    pub_pem.write_bytes(
+        pub.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    with pytest.raises(SystemExit) as err:
+        cli.main(["check", "--exact-hashes", str(exp.spki_hashes_bin_path), "--json", str(pub_pem)])
+    assert err.value.code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload[0]["status"] == "exact_match"
+    assert payload[0]["matched_by"] == "spki_sha256"
+
+
+def test_conditional_http_304_skips_reparse(tmp_path):
+    pki = _build_pki()
+    dm = DataManager(str(tmp_path / "http304.db"))
+    dl = Downloader(
+        cache_dir=str(tmp_path / "cache"), max_retries=1, concurrency=1, data_manager=dm
+    )
+    url = "https://ca.example.test/cond.crl"
+    sent_headers = []
+
+    class _Resp:
+        def __init__(self, status, body=b"", headers=None):
+            self.status = status
+            self._body = body
+            self.headers = headers or {}
+            self.content = self
+
+        async def iter_chunked(self, size):
+            if self._body:
+                yield self._body
+
+    class _Sess:
+        def __init__(self, responses):
+            self._it = iter(responses)
+
+        def get(self, _url, **kwargs):
+            sent_headers.append(kwargs.get("headers") or {})
+            resp = next(self._it)
+
+            @asynccontextmanager
+            async def cm():
+                yield resp
+
+            return cm()
+
+    sess = _Sess(
+        [
+            _Resp(
+                200,
+                pki["crl_der"],
+                {"ETag": '"v1"', "Last-Modified": "Mon, 01 Dec 2026 00:00:00 GMT"},
+            ),
+            _Resp(304, b"", {"ETag": '"v1"'}),
+        ]
+    )
+
+    async def run():
+        first = await dl._download_crl_with_retry(sess, url, asyncio.Semaphore(1))
+        assert first is not None and first[1] is True
+        crl_hash = hashlib.sha256(pki["crl_der"]).hexdigest()
+        dm.save_revoked_certs([], crl_hash=crl_hash)
+        cache_state = dm.get_crl_cache_state()
+        second = await dl._download_crl_with_retry(
+            sess, url, asyncio.Semaphore(1), cache_state=cache_state
+        )
+        return second
+
+    second = asyncio.run(run())
+    assert second is not None and second[1] is False
+    assert sent_headers[1]["If-None-Match"] == '"v1"'
+    assert sent_headers[1]["If-Modified-Since"] == "Mon, 01 Dec 2026 00:00:00 GMT"

@@ -14,10 +14,13 @@ env/
 *.db.*
 *.sqlite*
 cache/
+evidence/
 /data/
+.local/
 .release-restore/
 *.log
 reports/
+.DS_Store
 
 # Credentials
 .env

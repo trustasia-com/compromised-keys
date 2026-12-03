@@ -469,7 +469,12 @@ class CompromisedKeysManager:
     # ------------------------------------------------------------------
 
     def _export_all(self):
-        version = self.exporter.export_all(self.data_manager.iter_all_compromised_keys())
+        iter_evidence = getattr(self.data_manager, "iter_crl_evidence", None)
+        evidence_rows = iter_evidence() if callable(iter_evidence) else ()
+        version = self.exporter.export_all(
+            self.data_manager.iter_all_compromised_keys(),
+            crl_evidence=evidence_rows,
+        )
         return version, self.data_manager.get_db_stats()
 
     def _verify_exports(self) -> bool:

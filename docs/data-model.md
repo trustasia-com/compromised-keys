@@ -8,7 +8,7 @@ provider-specific query state.
 |:--|:--|
 | `revoked_certs` | Serial and issuer identity, revocation & observation dates, AKI provenance, dual public-key fingerprints (`key_hash`, `spki_sha256`), EC curve, certificate metadata, and cryptographic CRL/leaf verification provenance. |
 | `ca_certificates` | CCADB root and intermediate CA certificates (`cert_der`), trust-store inclusion status, capabilities (`tls_capable`, `smime_capable`, `code_signing_capable`), and evaluated chain trust. |
-| `crl_evidence` | Content-addressed inventory of archived signed DER CRLs that introduced new or backfilled `keyCompromise` evidence, with bundle and Internet Archive URIs. |
+| `crl_evidence` | Content-addressed inventory of archived signed DER CRLs that introduced new or backfilled `keyCompromise` evidence (coalesced losslessly within unarchived weekly windows before weekly Internet Archive upload), with bundle and Internet Archive URIs. |
 | `lookup_state` | Outcome, miss/error counters and next retry for each `(serial_number, issuer, source)`; resolved rows are pruned once a public key is accepted. |
 | `record_exclusions` | Exact operator exclusions with reason, actor, timestamps and optional expiry. |
 | `crl_status` | CCADB source attribution, HTTP validators (`etag`, `last_modified`), verification status, download health and parsing checkpoint. |

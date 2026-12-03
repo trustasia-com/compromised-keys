@@ -106,77 +106,63 @@ def cmd_ct_sync(args):
 
 
 def cmd_export(args):
-    """Export CSV, Bloom filter, and sorted binary exact-hash files from existing database."""
+    """Export CSVs, Bloom filter, and sorted binary SPKI hash file from existing database."""
     setup_logging(args.verbose, args.quiet)
     from compromised_keys.data_manager import DataManager
     from compromised_keys.exporter import Exporter
 
     dm = DataManager()
     exporter = Exporter()
-    version = exporter.export_all(dm.iter_all_compromised_keys())
+    version = exporter.export_all(
+        dm.iter_all_compromised_keys(), crl_evidence=dm.iter_crl_evidence()
+    )
     stats = dm.get_db_stats()
     print(f"Exported {stats['total_with_public_key']} keys. Version: {version}")
 
 
 def _extract_public_key_from_input(raw_bytes: bytes):
-    """Load public key from a PEM CSR, PEM/DER X.509 certificate, or PEM public key."""
-    from cryptography import x509
-    from cryptography.hazmat.primitives import serialization
+    """Load public key from a PEM CSR, PEM/DER X.509 certificate, or public key."""
+    from compromised_keys.checker import extract_public_key_from_bytes
 
-    if (
-        b"-----BEGIN CERTIFICATE REQUEST-----" in raw_bytes
-        or b"-----BEGIN NEW CERTIFICATE REQUEST-----" in raw_bytes
-    ):
-        csr = x509.load_pem_x509_csr(raw_bytes)
-        if not csr.is_signature_valid:
-            raise ValueError("CSR signature is invalid")
-        return csr.public_key()
-    if b"-----BEGIN CERTIFICATE-----" in raw_bytes:
-        return x509.load_pem_x509_certificate(raw_bytes).public_key()
-    if b"-----BEGIN PUBLIC KEY-----" in raw_bytes or b"-----BEGIN RSA PUBLIC KEY-----" in raw_bytes:
-        return serialization.load_pem_public_key(raw_bytes)
-    try:
-        return x509.load_der_x509_certificate(raw_bytes).public_key()
-    except ValueError:
-        csr = x509.load_der_x509_csr(raw_bytes)
-        if not csr.is_signature_valid:
-            raise ValueError("CSR signature is invalid") from None
-        return csr.public_key()
+    return extract_public_key_from_bytes(raw_bytes)
 
 
 def cmd_check(args):
-    """Check CSR, certificate, or public key files against Bloom filter or exact stores."""
+    """Check CSR, certificate, or public key files using two-stage BF + exact confirmation."""
     setup_logging(args.verbose, args.quiet)
     import json
 
-    from pybloom_live import BloomFilter
-
     from compromised_keys import config
-    from compromised_keys.crypto_utils import (
-        compute_key_hash_from_public_key,
-        compute_spki_sha256_from_public_key,
-    )
-    from compromised_keys.exporter import binary_hash_contains
+    from compromised_keys.checker import CompromisedKeyChecker
 
+    bf_arg = getattr(args, "bf", "") or ""
     exact_hashes = getattr(args, "exact_hashes", "") or ""
     exact_db = getattr(args, "exact_db", "") or ""
+    exact_csv = getattr(args, "exact_csv", "") or ""
+    bf_only = bool(getattr(args, "bf_only", False))
     as_json = bool(getattr(args, "json", False))
 
-    bf = None
-    if not exact_hashes and not exact_db:
-        bf_path = os.path.join(config.DATA_DIR, "compromised_keys.bf")
-        if not os.path.exists(bf_path):
-            print(f"Error: Bloom filter not found at {bf_path}", file=sys.stderr)
-            print("Run 'compromised-keys sync' or 'compromised-keys export' first.")
-            sys.exit(1)
-        with open(bf_path, "rb") as f:
-            bf = BloomFilter.fromfile(f)
-
-    if exact_hashes and not os.path.isfile(exact_hashes):
-        print(f"Error: Exact hash file not found at {exact_hashes}", file=sys.stderr)
+    explicit_exact = bool(exact_hashes or exact_db or exact_csv)
+    if bf_only and explicit_exact:
+        print("Error: --bf-only cannot be combined with --exact-* flags", file=sys.stderr)
         sys.exit(1)
-    if exact_db and not os.path.isfile(exact_db):
-        print(f"Error: Exact database not found at {exact_db}", file=sys.stderr)
+
+    bf_path = bf_arg
+    if not bf_path and not explicit_exact:
+        bf_path = os.path.join(config.DATA_DIR, "compromised_keys.bf")
+
+    try:
+        checker = CompromisedKeyChecker(
+            bf_path=bf_path,
+            exact_db="" if bf_only else exact_db,
+            exact_hashes="" if bf_only else exact_hashes,
+            exact_csv="" if bf_only else exact_csv,
+            auto_discover=not bf_only,
+        )
+    except FileNotFoundError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        if not bf_arg and not explicit_exact:
+            print("Run 'compromised-keys sync' or 'compromised-keys export' first.")
         sys.exit(1)
 
     matched = False
@@ -189,131 +175,63 @@ def cmd_check(args):
         else:
             print(text, file=sys.stderr if is_error else sys.stdout)
 
-    for input_path in args.csr_files:
-        if not os.path.exists(input_path):
-            failed = True
-            _emit(
-                {"file": input_path, "status": "error", "error": "file not found"},
-                f"ERROR: {input_path} (file not found)",
-                is_error=True,
-            )
-            continue
+    try:
+        for input_path in args.csr_files:
+            if not os.path.exists(input_path):
+                failed = True
+                _emit(
+                    {"file": input_path, "status": "error", "error": "file not found"},
+                    f"ERROR: {input_path} (file not found)",
+                    is_error=True,
+                )
+                continue
 
-        try:
-            with open(input_path, "rb") as f:
-                raw_data = f.read()
-
-            pub = _extract_public_key_from_input(raw_data)
-            fp, algorithm, key_size = compute_key_hash_from_public_key(pub)
-            spki_sha256 = compute_spki_sha256_from_public_key(pub)
-            if not fp:
-                raise ValueError("Unsupported key type")
-
-            if exact_db:
-                uri = Path(exact_db).resolve().as_uri() + "?mode=ro"
-                with sqlite3.connect(uri, uri=True) as conn:
-                    conn.row_factory = sqlite3.Row
-                    rows = [
-                        dict(row)
-                        for row in conn.execute(
-                            """
-                            SELECT serial_number, issuer, revocation_date,
-                                   key_hash, spki_sha256, crl_verification_status,
-                                   cert_sig_verified, evidence_crl_sha256
-                            FROM revoked_certs
-                            WHERE cleaned_at IS NULL
-                              AND (spki_sha256 = ? OR key_hash = ?)
-                            LIMIT 10
-                            """,
-                            (spki_sha256, fp),
-                        ).fetchall()
-                    ]
-                if rows:
+            try:
+                res = checker.check_file(input_path)
+                payload = res.to_dict(file_path=input_path)
+                if res.status == "exact_match":
                     matched = True
                     verified = any(
                         r.get("crl_verification_status")
                         in ("verified_ccadb_ca", "verified_delegated_signer")
-                        for r in rows
+                        for r in res.matches
                     )
+                    detail = f"key_hash: {res.key_hash}, spki_sha256: {res.spki_sha256}"
+                    if res.matches:
+                        detail += f", records: {len(res.matches)}, crl_verified: {verified}"
                     _emit(
-                        {
-                            "file": input_path,
-                            "status": "exact_match",
-                            "key_hash": fp,
-                            "spki_sha256": spki_sha256,
-                            "algorithm": algorithm,
-                            "key_size": key_size,
-                            "matches": rows,
-                        },
-                        f"EXACT MATCH: {input_path} (key_hash: {fp}, spki_sha256: {spki_sha256}, "
-                        f"records: {len(rows)}, crl_verified: {verified})",
+                        payload,
+                        f"EXACT MATCH ({res.matched_by} via {res.confirmation_source}): "
+                        f"{input_path} ({detail})",
                     )
-                else:
-                    _emit(
-                        {
-                            "file": input_path,
-                            "status": "not_listed",
-                            "key_hash": fp,
-                            "spki_sha256": spki_sha256,
-                        },
-                        f"NOT LISTED: {input_path} (hash: {fp}, spki_sha256: {spki_sha256})",
-                    )
-            elif exact_hashes:
-                hit_spki = binary_hash_contains(exact_hashes, spki_sha256)
-                hit_key = False if hit_spki else binary_hash_contains(exact_hashes, fp)
-                if hit_spki or hit_key:
+                elif res.status == "possible_match":
                     matched = True
-                    match_kind = "spki_sha256" if hit_spki else "key_hash"
                     _emit(
-                        {
-                            "file": input_path,
-                            "status": "exact_match",
-                            "matched_by": match_kind,
-                            "key_hash": fp,
-                            "spki_sha256": spki_sha256,
-                        },
-                        f"EXACT MATCH ({match_kind}): {input_path} "
-                        f"(key_hash: {fp}, spki_sha256: {spki_sha256})",
+                        payload,
+                        f"POSSIBLE MATCH: {input_path}; confirm against exact dataset "
+                        f"(key_hash: {res.key_hash}, spki_sha256: {res.spki_sha256})",
+                    )
+                elif res.false_positive_cleared:
+                    _emit(
+                        payload,
+                        f"NOT LISTED (Bloom false positive cleared via {res.confirmation_source}): "
+                        f"{input_path} (key_hash: {res.key_hash}, spki_sha256: {res.spki_sha256})",
                     )
                 else:
                     _emit(
-                        {
-                            "file": input_path,
-                            "status": "not_listed",
-                            "key_hash": fp,
-                            "spki_sha256": spki_sha256,
-                        },
-                        f"NOT LISTED: {input_path} (hash: {fp}, spki_sha256: {spki_sha256})",
+                        payload,
+                        f"NOT LISTED: {input_path} "
+                        f"(key_hash: {res.key_hash}, spki_sha256: {res.spki_sha256})",
                     )
-            elif fp in bf:
-                matched = True
+            except Exception as e:
+                failed = True
                 _emit(
-                    {
-                        "file": input_path,
-                        "status": "possible_match",
-                        "key_hash": fp,
-                        "spki_sha256": spki_sha256,
-                    },
-                    f"POSSIBLE MATCH: {input_path}; confirm against same-version CSV (hash: {fp})",
+                    {"file": input_path, "status": "error", "error": str(e)},
+                    f"ERROR: {input_path}: {e}",
+                    is_error=True,
                 )
-            else:
-                _emit(
-                    {
-                        "file": input_path,
-                        "status": "not_listed",
-                        "key_hash": fp,
-                        "spki_sha256": spki_sha256,
-                    },
-                    f"NOT LISTED: {input_path} (hash: {fp})",
-                )
-
-        except Exception as e:
-            failed = True
-            _emit(
-                {"file": input_path, "status": "error", "error": str(e)},
-                f"ERROR: {input_path}: {e}",
-                is_error=True,
-            )
+    finally:
+        checker.close()
 
     if as_json:
         print(json.dumps(json_results, indent=2))
@@ -509,125 +427,10 @@ def cmd_analyze_misses(args):
     """Print a breakdown of revoked records currently missing a public key."""
     setup_logging(args.verbose, args.quiet)
     import json
-    import sqlite3
 
     from compromised_keys.data_manager import DataManager
 
-    dm = DataManager()
-    out = {}
-    with sqlite3.connect(dm.db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT count(*) AS n FROM revoked_certs
-            WHERE public_key IS NULL AND cleaned_at IS NULL
-            """
-        )
-        out["total_missing"] = cur.fetchone()["n"]
-
-        cur.execute(
-            """
-            SELECT count(*) AS n FROM revoked_certs
-            WHERE public_key IS NULL AND cleaned_at IS NULL AND EXISTS (
-                SELECT 1 FROM record_exclusions e
-                WHERE e.serial_number = revoked_certs.serial_number
-                  AND e.issuer = revoked_certs.issuer
-                  AND e.active = 1
-                  AND (e.expires_at IS NULL OR e.expires_at > datetime('now'))
-              )
-            """
-        )
-        out["active_exclusions"] = cur.fetchone()["n"]
-
-        cur.execute(
-            """
-            SELECT source, count(*) AS n FROM lookup_state s
-            JOIN revoked_certs r USING (serial_number, issuer)
-            WHERE r.public_key IS NULL AND r.cleaned_at IS NULL
-              AND s.next_retry_after > datetime('now')
-            GROUP BY source ORDER BY source
-            """
-        )
-        out["in_backoff_by_source"] = [dict(row) for row in cur.fetchall()]
-
-        cur.execute(
-            """
-            SELECT source, last_outcome AS outcome, count(*) AS n
-            FROM lookup_state s JOIN revoked_certs r USING (serial_number, issuer)
-            WHERE r.public_key IS NULL AND r.cleaned_at IS NULL
-            GROUP BY source, last_outcome ORDER BY source, n DESC
-            """
-        )
-        out["lookup_outcomes"] = [dict(row) for row in cur.fetchall()]
-
-        cur.execute(
-            """
-            SELECT source, count(*) AS n FROM lookup_state s
-            JOIN revoked_certs r USING (serial_number, issuer)
-            WHERE r.public_key IS NULL AND r.cleaned_at IS NULL
-              AND s.last_outcome = 'missing_der'
-            GROUP BY source ORDER BY source
-            """
-        )
-        out["missing_der_by_source"] = [dict(row) for row in cur.fetchall()]
-
-        cur.execute(
-            """
-            SELECT substr(revocation_date, 1, 4) AS year, count(*) AS n
-            FROM revoked_certs
-            WHERE public_key IS NULL AND cleaned_at IS NULL
-            GROUP BY year ORDER BY year DESC LIMIT 15
-            """
-        )
-        out["by_year"] = [dict(r) for r in cur.fetchall()]
-
-        cur.execute(
-            """
-            SELECT issuer, count(*) AS n
-            FROM revoked_certs
-            WHERE public_key IS NULL AND cleaned_at IS NULL
-            GROUP BY issuer ORDER BY n DESC LIMIT 20
-            """
-        )
-        out["top_issuers"] = [dict(r) for r in cur.fetchall()]
-
-        cur.execute(
-            """
-            SELECT COALESCE(crl_verification_status, 'legacy_unverified') AS status, count(*) AS n
-            FROM revoked_certs
-            WHERE public_key IS NULL AND cleaned_at IS NULL
-            GROUP BY status ORDER BY n DESC
-            """
-        )
-        out["by_crl_verification_status"] = [dict(r) for r in cur.fetchall()]
-
-        # Classify missing records by CCADB CA capability profile (TLS-only vs multi-purpose).
-        from compromised_keys.crypto_utils import normalize_issuer
-
-        ca_profiles = {}
-        for row in cur.execute(
-            "SELECT normalized_subject, tls_capable, smime_capable, code_signing_capable "
-            "FROM ca_certificates WHERE normalized_subject IS NOT NULL AND normalized_subject != ''"
-        ).fetchall():
-            norm_sub = row["normalized_subject"]
-            is_multi = bool(row["smime_capable"]) or bool(row["code_signing_capable"])
-            if norm_sub not in ca_profiles or is_multi:
-                ca_profiles[norm_sub] = "multipurpose_non_tls_ca" if is_multi else "tls_only_ca"
-
-        profile_counts = {"multipurpose_non_tls_ca": 0, "tls_only_ca": 0, "unknown_ca": 0}
-        for row in cur.execute(
-            """
-            SELECT issuer, count(*) AS n
-            FROM revoked_certs
-            WHERE public_key IS NULL AND cleaned_at IS NULL
-            GROUP BY issuer
-            """
-        ).fetchall():
-            profile = ca_profiles.get(normalize_issuer(row["issuer"]), "unknown_ca")
-            profile_counts[profile] += row["n"]
-        out["by_ca_profile"] = profile_counts
-
+    out = DataManager().get_misses_report()
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
@@ -868,14 +671,29 @@ def build_parser():
     )
     p_check.add_argument("csr_files", nargs="+", help="CSR, certificate, or public key file paths")
     p_check.add_argument(
+        "--bf",
+        default="",
+        help="Path to Bloom filter (.bf) for Stage-1 fast-reject (default: <DATA_DIR>/compromised_keys.bf)",
+    )
+    p_check.add_argument(
         "--exact-hashes",
         default="",
-        help="Path to sorted binary hash file (compromised_spki_sha256.bin or compromised_key_hashes.bin) for zero-FP lookup",
+        help="Path to sorted binary hash file (compromised_spki_sha256.bin) for zero-FP confirmation",
     )
     p_check.add_argument(
         "--exact-db",
         default="",
-        help="Path to SQLite database for exact confirmation with verification metadata",
+        help="Path to SQLite database for exact confirmation with verification & evidence metadata",
+    )
+    p_check.add_argument(
+        "--exact-csv",
+        default="",
+        help="Path to compromised_keys.csv(.gz) for exact confirmation",
+    )
+    p_check.add_argument(
+        "--bf-only",
+        action="store_true",
+        help="Do not auto-discover sibling exact stores; return POSSIBLE MATCH on Bloom hit",
     )
     p_check.add_argument("--json", action="store_true", help="Emit JSON output")
     p_check.add_argument("-v", "--verbose", action="store_true")

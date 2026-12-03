@@ -1,0 +1,130 @@
+name: Weekly Evidence Archive
+
+on:
+  schedule:
+    - cron: "0 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview Internet Archive uploads without modifying remote items or database URIs
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: daily-data-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: Pack and upload verified CRL evidence
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, compromised-keys-sync]
+    environment: data-production
+    timeout-minutes: 180
+    env:
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Mask local runner paths
+        run: |
+          for path in "$HOME" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$RUNNER_TOOL_CACHE"; do
+            if [ -n "$path" ] && [ "$path" != / ]; then
+              printf '::add-mask::%s\n' "$path"
+            fi
+          done
+
+      - name: Checkout trusted source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select runner Python 3.14
+        run: |
+          set -euo pipefail
+          PYTHON_BIN="$(command -v python3.14 || true)"
+          if [ -z "$PYTHON_BIN" ]; then
+            echo "::error::Python 3.14 is required on the self-hosted runner."
+            exit 1
+          fi
+          "$PYTHON_BIN" --version
+          echo "PYTHON_BIN=$PYTHON_BIN" >> "$GITHUB_ENV"
+
+      - name: Check runner evidence paths
+        run: |
+          set -euo pipefail
+          EVIDENCE_DIR="$RUNNER_TOOL_CACHE/compromised-keys-evidence"
+          STATE_DIR="$RUNNER_TOOL_CACHE/compromised-keys-state"
+          REPORT_DIR="$RUNNER_TOOL_CACHE/compromised-keys-reports/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          DB_PATH="$STATE_DIR/compromised_keys.db"
+          if [ ! -f "$DB_PATH" ]; then
+            echo "::error::Production SQLite database not found at $DB_PATH"
+            exit 1
+          fi
+          mkdir -p "$EVIDENCE_DIR" "$REPORT_DIR"
+          chmod 700 "$EVIDENCE_DIR" "$REPORT_DIR"
+          echo "COMPROMISED_KEYS_EVIDENCE_DIR=$EVIDENCE_DIR" >> "$GITHUB_ENV"
+          echo "COMPROMISED_KEYS_DB=$DB_PATH" >> "$GITHUB_ENV"
+          echo "REPORT_DIR=$REPORT_DIR" >> "$GITHUB_ENV"
+
+      - name: Install package
+        run: |
+          "$PYTHON_BIN" -m venv "$RUNNER_TEMP/compromised-keys-venv"
+          source "$RUNNER_TEMP/compromised-keys-venv/bin/activate"
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install ".[release]"
+          echo "$RUNNER_TEMP/compromised-keys-venv/bin" >> "$GITHUB_PATH"
+        timeout-minutes: 15
+
+      - name: Pack staged CRL evidence bundles
+        if: inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          compromised-keys pack-evidence --remove-staged \
+            > "$REPORT_DIR/pack_evidence.json"
+          cat "$REPORT_DIR/pack_evidence.json"
+        timeout-minutes: 45
+
+      - name: Upload packed bundles to Internet Archive
+        env:
+          IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
+          IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          ARGS=()
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            ARGS+=(--dry-run)
+          elif [ -z "${IA_ACCESS_KEY:-}" ] || [ -z "${IA_SECRET_KEY:-}" ]; then
+            echo "::error::IA_ACCESS_KEY and IA_SECRET_KEY secrets are required."
+            exit 1
+          fi
+          compromised-keys archive-evidence "${ARGS[@]}" \
+            > "$REPORT_DIR/archive_evidence.json"
+          cat "$REPORT_DIR/archive_evidence.json"
+        timeout-minutes: 120
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "## Weekly CRL evidence archive"
+            echo
+            if [ -f "$REPORT_DIR/pack_evidence.json" ]; then
+              echo "### Pack summary"
+              echo '```json'
+              cat "$REPORT_DIR/pack_evidence.json"
+              echo '```'
+            fi
+            if [ -f "$REPORT_DIR/archive_evidence.json" ]; then
+              echo "### Internet Archive upload summary"
+              echo '```json'
+              cat "$REPORT_DIR/archive_evidence.json"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

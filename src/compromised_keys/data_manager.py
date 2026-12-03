@@ -431,8 +431,22 @@ class DataManager:
                     for row in rows:
                         existing[(row[0], row[1])] = row
 
+            # Preload unpacked CRL SHA-256s so newer evidence can coalesce same-week
+            # still-present records while preserving evidence for expired/removed certs.
+            unpacked_evidence_shas = (
+                {
+                    row[0]
+                    for row in cursor.execute(
+                        "SELECT crl_sha256 FROM crl_evidence WHERE archive_bundle IS NULL"
+                    ).fetchall()
+                }
+                if is_verified and ev_crl_sha256
+                else set()
+            )
+
             inserts = []
             backfill_updates = []
+            coalesce_updates = []
             plain_updates = []
             seen_in_batch = set()
 
@@ -484,8 +498,36 @@ class DataManager:
                     cur_ver_status not in VERIFIED_CRL_STATUSES or not cur_ev_sha
                 )
                 rev_changed = rev_date is not None and cur_rev_date != rev_date
+                can_coalesce = (
+                    is_verified
+                    and ev_crl_sha256
+                    and not needs_backfill
+                    and not rev_changed
+                    and bool(cur_ev_sha)
+                    and cur_ev_sha != ev_crl_sha256
+                    and cur_ev_sha in unpacked_evidence_shas
+                )
 
                 if not (needs_aki or needs_backfill or rev_changed):
+                    if can_coalesce:
+                        coalesce_updates.append(
+                            (
+                                cur_rev_date,
+                                cur_first_rev or cur_rev_date or rev_date,
+                                cur_aki,
+                                cur_aki_source,
+                                now,
+                                ev_status,
+                                ev_crl_sha256,
+                                ev_url,
+                                ev_this_update,
+                                ev_crl_number,
+                                ev_ca_sha256,
+                                ev_observed_at,
+                                sn,
+                                issuer,
+                            )
+                        )
                     stats["unchanged"] += 1
                     continue
 
@@ -501,7 +543,7 @@ class DataManager:
                 next_first_rev = cur_first_rev or cur_rev_date or rev_date
                 next_rev_date = rev_date if rev_date is not None else cur_rev_date
 
-                if needs_backfill:
+                if needs_backfill or (rev_changed and is_verified and ev_crl_sha256):
                     backfill_updates.append(
                         (
                             next_rev_date,
@@ -521,17 +563,37 @@ class DataManager:
                         )
                     )
                 else:
-                    plain_updates.append(
-                        (
-                            next_rev_date,
-                            next_first_rev,
-                            next_aki,
-                            next_aki_source,
-                            now,
-                            sn,
-                            issuer,
+                    if can_coalesce:
+                        coalesce_updates.append(
+                            (
+                                next_rev_date,
+                                next_first_rev,
+                                next_aki,
+                                next_aki_source,
+                                now,
+                                ev_status,
+                                ev_crl_sha256,
+                                ev_url,
+                                ev_this_update,
+                                ev_crl_number,
+                                ev_ca_sha256,
+                                ev_observed_at,
+                                sn,
+                                issuer,
+                            )
                         )
-                    )
+                    else:
+                        plain_updates.append(
+                            (
+                                next_rev_date,
+                                next_first_rev,
+                                next_aki,
+                                next_aki_source,
+                                now,
+                                sn,
+                                issuer,
+                            )
+                        )
 
             if inserts:
                 cursor.executemany(
@@ -547,6 +609,14 @@ class DataManager:
                     """,
                     inserts,
                 )
+
+            has_new_evidence = (
+                stats["inserted"] > 0
+                or stats["backfilled"] > 0
+                or stats["revocation_date_changed"] > 0
+            )
+            if has_new_evidence and coalesce_updates:
+                backfill_updates.extend(coalesce_updates)
 
             if backfill_updates:
                 cursor.executemany(
@@ -583,11 +653,6 @@ class DataManager:
                     plain_updates,
                 )
 
-            has_new_evidence = (
-                stats["inserted"] > 0
-                or stats["backfilled"] > 0
-                or stats["revocation_date_changed"] > 0
-            )
             if is_verified and ev_crl_sha256 and has_new_evidence:
                 cursor.execute(
                     """
@@ -901,6 +966,47 @@ class DataManager:
                 "SELECT * FROM crl_evidence WHERE archive_bundle IS NULL ORDER BY fetched_at ASC"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def prune_unreferenced_unpacked_crl_evidence(self) -> List[str]:
+        """Remove unpacked crl_evidence rows no longer referenced by any revoked_certs row."""
+        with self._connect() as conn:
+            pruned = [
+                row[0]
+                for row in conn.execute(
+                    """
+                    SELECT e.crl_sha256
+                    FROM crl_evidence e
+                    WHERE e.archive_bundle IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM revoked_certs r
+                          WHERE r.evidence_crl_sha256 = e.crl_sha256
+                      )
+                    """
+                ).fetchall()
+            ]
+            if pruned:
+                conn.executemany(
+                    "DELETE FROM crl_evidence WHERE crl_sha256 = ? AND archive_bundle IS NULL",
+                    [(digest,) for digest in pruned],
+                )
+                conn.commit()
+            return pruned
+
+    def iter_crl_evidence(self, batch_size: int = 5000) -> Iterator[Dict]:
+        """Stream all CRL evidence records ordered deterministically by SHA-256."""
+        conn = self._connect()
+        try:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM crl_evidence ORDER BY crl_sha256")
+            while True:
+                rows = cursor.fetchmany(batch_size)
+                if not rows:
+                    break
+                for row in rows:
+                    yield dict(row)
+        finally:
+            conn.close()
 
     def mark_evidence_packed(self, crl_sha256_list: List[str], bundle_name: str) -> int:
         if not crl_sha256_list:
@@ -1238,6 +1344,120 @@ class DataManager:
     def get_all_compromised_keys(self) -> List[Dict]:
         """Return all records that have a public key and have not been cleaned up."""
         return list(self.iter_all_compromised_keys())
+
+    def get_misses_report(self) -> Dict:
+        """Return breakdown statistics for revoked records still missing a public key."""
+        out: Dict = {}
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT count(*) AS n FROM revoked_certs
+                WHERE public_key IS NULL AND cleaned_at IS NULL
+                """
+            )
+            out["total_missing"] = cur.fetchone()["n"]
+
+            cur.execute(
+                """
+                SELECT count(*) AS n FROM revoked_certs
+                WHERE public_key IS NULL AND cleaned_at IS NULL AND EXISTS (
+                    SELECT 1 FROM record_exclusions e
+                    WHERE e.serial_number = revoked_certs.serial_number
+                      AND e.issuer = revoked_certs.issuer
+                      AND e.active = 1
+                      AND (e.expires_at IS NULL OR e.expires_at > datetime('now'))
+                  )
+                """
+            )
+            out["active_exclusions"] = cur.fetchone()["n"]
+
+            cur.execute(
+                """
+                SELECT source, count(*) AS n FROM lookup_state s
+                JOIN revoked_certs r USING (serial_number, issuer)
+                WHERE r.public_key IS NULL AND r.cleaned_at IS NULL
+                  AND s.next_retry_after > datetime('now')
+                GROUP BY source ORDER BY source
+                """
+            )
+            out["in_backoff_by_source"] = [dict(row) for row in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT source, last_outcome AS outcome, count(*) AS n
+                FROM lookup_state s JOIN revoked_certs r USING (serial_number, issuer)
+                WHERE r.public_key IS NULL AND r.cleaned_at IS NULL
+                GROUP BY source, last_outcome ORDER BY source, n DESC
+                """
+            )
+            out["lookup_outcomes"] = [dict(row) for row in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT source, count(*) AS n FROM lookup_state s
+                JOIN revoked_certs r USING (serial_number, issuer)
+                WHERE r.public_key IS NULL AND r.cleaned_at IS NULL
+                  AND s.last_outcome = 'missing_der'
+                GROUP BY source ORDER BY source
+                """
+            )
+            out["missing_der_by_source"] = [dict(row) for row in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT substr(revocation_date, 1, 4) AS year, count(*) AS n
+                FROM revoked_certs
+                WHERE public_key IS NULL AND cleaned_at IS NULL
+                GROUP BY year ORDER BY year DESC LIMIT 15
+                """
+            )
+            out["by_year"] = [dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT issuer, count(*) AS n
+                FROM revoked_certs
+                WHERE public_key IS NULL AND cleaned_at IS NULL
+                GROUP BY issuer ORDER BY n DESC LIMIT 20
+                """
+            )
+            out["top_issuers"] = [dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT COALESCE(crl_verification_status, 'legacy_unverified') AS status, count(*) AS n
+                FROM revoked_certs
+                WHERE public_key IS NULL AND cleaned_at IS NULL
+                GROUP BY status ORDER BY n DESC
+                """
+            )
+            out["by_crl_verification_status"] = [dict(r) for r in cur.fetchall()]
+
+            ca_profiles: Dict[str, str] = {}
+            for row in cur.execute(
+                "SELECT normalized_subject, tls_capable, smime_capable, code_signing_capable "
+                "FROM ca_certificates WHERE normalized_subject IS NOT NULL AND normalized_subject != ''"
+            ).fetchall():
+                norm_sub = row["normalized_subject"]
+                is_multi = bool(row["smime_capable"]) or bool(row["code_signing_capable"])
+                if norm_sub not in ca_profiles or is_multi:
+                    ca_profiles[norm_sub] = "multipurpose_non_tls_ca" if is_multi else "tls_only_ca"
+
+            profile_counts = {"multipurpose_non_tls_ca": 0, "tls_only_ca": 0, "unknown_ca": 0}
+            for row in cur.execute(
+                """
+                SELECT issuer, count(*) AS n
+                FROM revoked_certs
+                WHERE public_key IS NULL AND cleaned_at IS NULL
+                GROUP BY issuer
+                """
+            ).fetchall():
+                profile = ca_profiles.get(normalize_issuer(row["issuer"]), "unknown_ca")
+                profile_counts[profile] += row["n"]
+            out["by_ca_profile"] = profile_counts
+        return out
 
     def get_db_stats(self) -> Dict:
         with self._connect() as conn:

@@ -5,7 +5,7 @@ import mmap
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterable, Set
+from typing import Dict, Iterable, Optional, Set
 
 from pybloom_live import BloomFilter
 
@@ -39,8 +39,29 @@ CSV_FIELD_ORDER = [
     "public_key",
 ]
 
-KEY_HASHES_BIN_FILENAME = "compromised_key_hashes.bin"
+CRL_EVIDENCE_CSV_FILENAME = "crl_evidence.csv"
 SPKI_HASHES_BIN_FILENAME = "compromised_spki_sha256.bin"
+
+CRL_EVIDENCE_FIELD_ORDER = [
+    "crl_sha256",
+    "url",
+    "issuer",
+    "aki",
+    "this_update",
+    "next_update",
+    "crl_number",
+    "ca_cert_sha256",
+    "verification_status",
+    "chain_trusted",
+    "fetched_at",
+    "size_bytes",
+    "key_compromise_count",
+    "new_records_count",
+    "backfilled_records_count",
+    "archive_bundle",
+    "archive_uri",
+    "archived_at",
+]
 
 
 def _hex_to_digest32(value: str) -> bytes | None:
@@ -93,8 +114,8 @@ class Exporter:
         self.csv_dir = csv_dir or config.DATA_DIR
         self.bf_dir = bf_dir or self.csv_dir
         self.csv_path = os.path.join(self.csv_dir, "compromised_keys.csv")
+        self.crl_evidence_csv_path = os.path.join(self.csv_dir, CRL_EVIDENCE_CSV_FILENAME)
         self.bf_path = os.path.join(self.bf_dir, "compromised_keys.bf")
-        self.key_hashes_bin_path = os.path.join(self.csv_dir, KEY_HASHES_BIN_FILENAME)
         self.spki_hashes_bin_path = os.path.join(self.csv_dir, SPKI_HASHES_BIN_FILENAME)
         self.metadata_path = os.path.join(self.csv_dir, "metadata.json")
 
@@ -120,13 +141,13 @@ class Exporter:
                     "filename": "compromised_keys.csv",
                     "sha256": self._calculate_sha256(self.csv_path),
                 },
+                "crl_evidence_csv": {
+                    "filename": CRL_EVIDENCE_CSV_FILENAME,
+                    "sha256": self._calculate_sha256(self.crl_evidence_csv_path),
+                },
                 "bloom_filter": {
                     "filename": "compromised_keys.bf",
                     "sha256": self._calculate_sha256(self.bf_path),
-                },
-                "key_hashes_bin": {
-                    "filename": KEY_HASHES_BIN_FILENAME,
-                    "sha256": self._calculate_sha256(self.key_hashes_bin_path),
                 },
                 "spki_hashes_bin": {
                     "filename": SPKI_HASHES_BIN_FILENAME,
@@ -139,6 +160,17 @@ class Exporter:
         with atomic_write(self.metadata_path, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=4, ensure_ascii=False)
         logger.info(f"Metadata manifest generated at {self.metadata_path}")
+
+    def export_crl_evidence_csv(self, evidence_rows: Iterable[Dict]) -> int:
+        count = 0
+        with atomic_write(self.crl_evidence_csv_path, "w", newline="", encoding="utf-8") as f:
+            dict_writer = csv.DictWriter(f, fieldnames=CRL_EVIDENCE_FIELD_ORDER)
+            dict_writer.writeheader()
+            for item in evidence_rows:
+                dict_writer.writerow({key: item.get(key) for key in CRL_EVIDENCE_FIELD_ORDER})
+                count += 1
+        logger.info("Exported %d CRL evidence rows to %s", count, self.crl_evidence_csv_path)
+        return count
 
     def export_to_csv(self, compromised_keys: Iterable[Dict]) -> int:
         count = 0
@@ -167,12 +199,14 @@ class Exporter:
         self._build_bloom_from_hashes(valid_hashes, error_rate=error_rate)
 
     def export_stream_artifacts(
-        self, compromised_keys: Iterable[Dict], error_rate: float = 0.001
+        self,
+        compromised_keys: Iterable[Dict],
+        crl_evidence: Optional[Iterable[Dict]] = None,
+        error_rate: float = 0.001,
     ) -> int:
-        """Stream records once to generate CSV, Bloom filter, and sorted binary hash files."""
+        """Stream records once to generate CSVs, Bloom filter, and sorted SPKI binary hash file."""
         count = 0
         bf_hashes: Set[str] = set()
-        key_hash_bytes: Set[bytes] = set()
         spki_hash_bytes: Set[bytes] = set()
 
         with atomic_write(self.csv_path, "w", newline="", encoding="utf-8") as f:
@@ -184,9 +218,6 @@ class Exporter:
                 kh = item.get("key_hash")
                 if kh:
                     bf_hashes.add(kh)
-                    digest = _hex_to_digest32(kh)
-                    if digest is not None:
-                        key_hash_bytes.add(digest)
                 spki_sha = item.get("spki_sha256")
                 if spki_sha:
                     digest = _hex_to_digest32(spki_sha)
@@ -194,19 +225,19 @@ class Exporter:
                         spki_hash_bytes.add(digest)
 
         logger.info("Exported %d keys to %s", count, self.csv_path)
+        self.export_crl_evidence_csv(crl_evidence or ())
         self._build_bloom_from_hashes(bf_hashes, error_rate=error_rate)
-        kh_count = write_sorted_binary_hashes(key_hash_bytes, self.key_hashes_bin_path)
         spki_count = write_sorted_binary_hashes(spki_hash_bytes, self.spki_hashes_bin_path)
-        logger.info(
-            "Exported binary exact-hash sets: %d key_hashes, %d spki_sha256",
-            kh_count,
-            spki_count,
-        )
+        logger.info("Exported binary exact SPKI hash set: %d spki_sha256", spki_count)
         return count
 
-    def export_all(self, compromised_keys: Iterable[Dict]) -> str:
-        """Stream data once, write binary/Bloom artifacts, and write manifest last."""
-        total = self.export_stream_artifacts(compromised_keys)
+    def export_all(
+        self,
+        compromised_keys: Iterable[Dict],
+        crl_evidence: Optional[Iterable[Dict]] = None,
+    ) -> str:
+        """Stream data once, write binary/Bloom/evidence artifacts, and write manifest last."""
+        total = self.export_stream_artifacts(compromised_keys, crl_evidence=crl_evidence)
         version = datetime.now(timezone.utc).strftime("data-v%Y.%m.%d.%H%M")
         self.generate_metadata(version, total)
         return version

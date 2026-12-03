@@ -647,10 +647,10 @@ def test_prepare_and_restore_release_succeeds_from_wal_database(tmp_path):
 
     export_dir = tmp_path / "exports"
     export_dir.mkdir()
-    version = Exporter(str(export_dir)).export_all(dm.iter_all_compromised_keys())
+    version = Exporter(str(export_dir)).export_all(
+        dm.iter_all_compromised_keys(), crl_evidence=dm.iter_crl_evidence()
+    )
     stats = dm.get_db_stats()
-    (export_dir / "db_stats.json").write_text(json.dumps(stats), encoding="utf-8")
-    (export_dir / "misses_report.json").write_text("{}\n", encoding="utf-8")
     report = {
         "run_id": "wal-run-1",
         "release": {"status": "ready"},
@@ -856,3 +856,276 @@ def test_crl_sync_reports_ca_trust_store_error_on_degradation(tmp_path, monkeypa
     stats = asyncio.run(mgr.crl_sync_only(verify_signatures=True))
     assert stats["ca_certificates_loaded"] == 0
     assert "RuntimeError: ccadb pem fetch unavailable" in stats["ca_trust_store_error"]
+
+
+def test_within_week_crl_coalescing_preserves_expired_cert_evidence(tmp_path):
+    db_path = tmp_path / "coalesce.db"
+    evidence_dir = tmp_path / "evidence"
+    staging_dir = evidence_dir / "staging"
+    dm = DataManager(str(db_path))
+
+    crl1_sha = "11" * 32
+    crl2_sha = "22" * 32
+    crl3_sha = "33" * 32
+    for sha in (crl1_sha, crl2_sha, crl3_sha):
+        p = staging_dir / sha[:2] / f"{sha}.crl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(sha.encode("ascii"))
+    # Adjust crl_sha256 to match actual sha256 of bytes for pack_evidence_bundles checksum verify
+    real_shas = []
+    for tag in (b"crl-bytes-1", b"crl-bytes-2", b"crl-bytes-3"):
+        digest = hashlib.sha256(tag).hexdigest()
+        p = staging_dir / digest[:2] / f"{digest}.crl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(tag)
+        real_shas.append(digest)
+    crl1_sha, crl2_sha, crl3_sha = real_shas
+
+    def _ev(digest, num):
+        return {
+            "crl_sha256": digest,
+            "url": "https://ca.example.test/crl",
+            "issuer": "CN=Coalesce Test CA",
+            "aki": "aa" * 20,
+            "this_update": f"2026-12-0{num}T00:00:00+00:00",
+            "crl_number": str(num),
+            "ca_cert_sha256": "cc" * 32,
+            "verification_status": "verified_ccadb_ca",
+            "chain_trusted": True,
+            "fetched_at": f"2026-12-0{num}T01:00:00+00:00",
+            "size_bytes": 11,
+        }
+
+    # Day 1: CRL 1 observes serials 01 and 02 (serial 01 will expire before Day 2).
+    dm.save_revoked_certs(
+        [
+            {
+                "serial_number": "01",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-01",
+            },
+            {
+                "serial_number": "02",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-01",
+            },
+        ],
+        crl_evidence=_ev(crl1_sha, 1),
+    )
+
+    # Day 2: CRL 2 still contains serial 02 (now plus serial 03), while serial 01 expired & left CRL 2.
+    dm.save_revoked_certs(
+        [
+            {
+                "serial_number": "02",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-01",
+            },
+            {
+                "serial_number": "03",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-02",
+            },
+        ],
+        crl_evidence=_ev(crl2_sha, 2),
+    )
+
+    with sqlite3.connect(db_path) as conn:
+        s1_ev = conn.execute(
+            "SELECT evidence_crl_sha256 FROM revoked_certs WHERE serial_number='01'"
+        ).fetchone()[0]
+        s2_ev = conn.execute(
+            "SELECT evidence_crl_sha256 FROM revoked_certs WHERE serial_number='02'"
+        ).fetchone()[0]
+    assert s1_ev == crl1_sha  # Preserved for expired cert!
+    assert s2_ev == crl2_sha  # Coalesced to newer same-week CRL!
+
+    # Day 3: CRL 3 contains serials 01 (hypothetically), 02, 03, plus new serial 04 -> supersedes CRL 2.
+    dm.save_revoked_certs(
+        [
+            {
+                "serial_number": "01",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-01",
+            },
+            {
+                "serial_number": "02",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-01",
+            },
+            {
+                "serial_number": "03",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-02",
+            },
+            {
+                "serial_number": "04",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-03",
+            },
+        ],
+        crl_evidence=_ev(crl3_sha, 3),
+    )
+
+    manifests = pack_evidence_bundles(
+        dm, evidence_dir=str(evidence_dir), date_label="2026-12-03", remove_staged=True
+    )
+    assert len(manifests) == 1
+    # Both CRL 1 and CRL 2 were completely superseded by CRL 3 before weekly pack!
+    packed_shas = {e["crl_sha256"] for e in manifests[0]["entries"]}
+    assert packed_shas == {crl3_sha}
+    assert not (staging_dir / crl1_sha[:2] / f"{crl1_sha}.crl").exists()
+    assert not (staging_dir / crl2_sha[:2] / f"{crl2_sha}.crl").exists()
+
+    # Now CRL 4 does NOT include serial 01 (say serial 01 expired after pack); serial 04 coalesces to
+    # CRL 4 only if CRL 4 is unpacked, whereas packed CRL 3 stays referenced if anything still points to it.
+    crl4_bytes = b"crl-bytes-4"
+    crl4_sha = hashlib.sha256(crl4_bytes).hexdigest()
+    p4 = staging_dir / crl4_sha[:2] / f"{crl4_sha}.crl"
+    p4.parent.mkdir(parents=True, exist_ok=True)
+    p4.write_bytes(crl4_bytes)
+    dm.save_revoked_certs(
+        [
+            {
+                "serial_number": "02",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-01",
+            },
+            {
+                "serial_number": "05",
+                "issuer": "CN=Coalesce Test CA",
+                "revocation_date": "2026-12-04",
+            },
+        ],
+        crl_evidence=_ev(crl4_sha, 4),
+    )
+    with sqlite3.connect(db_path) as conn:
+        s2_after = conn.execute(
+            "SELECT evidence_crl_sha256 FROM revoked_certs WHERE serial_number='02'"
+        ).fetchone()[0]
+    assert s2_after == crl3_sha  # Never overwrites already-packed evidence!
+
+
+def test_two_stage_checker_bloom_fast_reject_confirm_and_false_positive_clear(
+    tmp_path, monkeypatch, capsys
+):
+    from pybloom_live import BloomFilter
+
+    from compromised_keys.checker import CompromisedKeyChecker
+
+    compromised_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    fp_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    clean_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    kh_comp, _, _ = compute_key_hash_from_public_key(compromised_key.public_key())
+    spki_comp = compute_spki_sha256_from_public_key(compromised_key.public_key())
+    kh_fp, _, _ = compute_key_hash_from_public_key(fp_key.public_key())
+
+    db_path = tmp_path / "compromised_keys.db"
+    dm = DataManager(str(db_path))
+    crl_sha = "ab" * 32
+    dm.save_revoked_certs(
+        [
+            {
+                "serial_number": "0a",
+                "issuer": "CN=Checker CA",
+                "revocation_date": "2026-12-01",
+            }
+        ],
+        crl_evidence={
+            "crl_sha256": crl_sha,
+            "url": "https://ca.example.test/crl",
+            "issuer": "CN=Checker CA",
+            "verification_status": "verified_ccadb_ca",
+            "fetched_at": "2026-12-01T00:00:00Z",
+            "size_bytes": 123,
+        },
+    )
+    dm.mark_evidence_archived(
+        [(crl_sha, f"https://archive.org/download/test/b.zip/{crl_sha[:2]}/{crl_sha}.crl")]
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE revoked_certs
+            SET public_key = ?, key_hash = ?, spki_sha256 = ?,
+                key_algorithm = 'RSA', key_size = 2048
+            WHERE serial_number = '0a'
+            """,
+            (
+                compromised_key.public_key()
+                .public_bytes(
+                    serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+                )
+                .hex(),
+                kh_comp,
+                spki_comp,
+            ),
+        )
+
+    export_dir = tmp_path / "dist"
+    export_dir.mkdir()
+    exp = Exporter(str(export_dir))
+    exp.export_all(dm.iter_all_compromised_keys(), crl_evidence=dm.iter_crl_evidence())
+
+    # Build a properly sized Bloom filter containing kh_comp and injected false-positive kh_fp
+    # without overfilling capacity=1 (which would raise false-positive rate for clean_key).
+    bf = BloomFilter(capacity=1000, error_rate=0.001)
+    bf.add(kh_comp)
+    bf.add(kh_fp)
+    with open(exp.bf_path, "wb") as stream:
+        bf.tofile(stream)
+
+    # Move/copy SQLite alongside BF in export_dir? Or test explicit two-stage & sibling discovery:
+    # Auto-discovery from exp.bf_path picks compromised_spki_sha256.bin in export_dir.
+    with CompromisedKeyChecker(bf_path=exp.bf_path) as checker:
+        assert checker.exact_hashes == exp.spki_hashes_bin_path
+        r_clean = checker.check_public_key(clean_key.public_key())
+        assert r_clean.status == "not_listed"
+        assert r_clean.bloom_hit is False
+        assert r_clean.false_positive_cleared is False
+
+        r_fp = checker.check_public_key(fp_key.public_key())
+        assert r_fp.status == "not_listed"
+        assert r_fp.bloom_hit is True
+        assert r_fp.false_positive_cleared is True
+        assert r_fp.confirmed is False
+
+        r_hit = checker.check_public_key(compromised_key.public_key())
+        assert r_hit.status == "exact_match"
+        assert r_hit.bloom_hit is True
+        assert r_hit.confirmed is True
+        assert r_hit.matched_by == "spki_sha256"
+
+    # Also test BF + exact_db confirmation includes archive_uri + verification metadata.
+    with CompromisedKeyChecker(bf_path=exp.bf_path, exact_db=db_path) as db_checker:
+        r_db = db_checker.check_public_key(compromised_key.public_key())
+        assert r_db.status == "exact_match"
+        assert r_db.confirmation_source == "exact_db"
+        assert r_db.matches[0]["crl_verification_status"] == "verified_ccadb_ca"
+        assert r_db.matches[0]["archive_uri"].startswith("https://archive.org/download/")
+
+        r_db_fp = db_checker.check_public_key(fp_key.public_key())
+        assert r_db_fp.status == "not_listed"
+        assert r_db_fp.bloom_hit is True
+        assert r_db_fp.false_positive_cleared is True
+
+    # Test BF + exact_csv confirmation.
+    with CompromisedKeyChecker(bf_path=exp.bf_path, exact_csv=exp.csv_path) as csv_checker:
+        r_csv = csv_checker.check_public_key(compromised_key.public_key())
+        assert r_csv.status == "exact_match"
+        assert r_csv.confirmation_source == "exact_csv"
+        assert csv_checker.check_public_key(fp_key.public_key()).false_positive_cleared is True
+
+    # CLI check exits 0 when BF false positive is cleared by auto-discovered exact store.
+    fp_pem = tmp_path / "fp.pub.pem"
+    fp_pem.write_bytes(
+        fp_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    cli.main(["check", "--bf", exp.bf_path, "--json", str(fp_pem)])
+    out = json.loads(capsys.readouterr().out)
+    assert out[0]["status"] == "not_listed"
+    assert out[0]["bloom_hit"] is True
+    assert out[0]["false_positive_cleared"] is True

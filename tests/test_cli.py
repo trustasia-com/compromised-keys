@@ -67,7 +67,10 @@ def test_check_processes_all_inputs_after_a_match(monkeypatch, tmp_path, capsys)
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.x509.oid import NameOID
 
-    from compromised_keys.crypto_utils import compute_key_hash_from_public_key
+    from compromised_keys.crypto_utils import (
+        compute_key_hash_from_public_key,
+        compute_spki_sha256_from_public_key,
+    )
     from compromised_keys.exporter import Exporter
 
     monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
@@ -80,10 +83,18 @@ def test_check_processes_all_inputs_after_a_match(monkeypatch, tmp_path, capsys)
     csr_path = tmp_path / "test.csr"
     csr_path.write_bytes(csr.public_bytes(serialization.Encoding.PEM))
     fingerprint, _algorithm, _size = compute_key_hash_from_public_key(csr.public_key())
-    Exporter(csv_dir=str(tmp_path), bf_dir=str(tmp_path)).export_all([{"key_hash": fingerprint}])
+    spki_sha256 = compute_spki_sha256_from_public_key(csr.public_key())
+    Exporter(csv_dir=str(tmp_path), bf_dir=str(tmp_path)).export_all(
+        [{"key_hash": fingerprint, "spki_sha256": spki_sha256}]
+    )
     with pytest.raises(SystemExit) as error:
         cli.main(["check", str(csr_path), str(tmp_path / "missing.csr")])
     assert error.value.code == 2
     output = capsys.readouterr()
-    assert "POSSIBLE MATCH" in output.out
+    assert "EXACT MATCH" in output.out
     assert "missing.csr" in output.err
+
+    with pytest.raises(SystemExit) as error_bf:
+        cli.main(["check", "--bf-only", str(csr_path)])
+    assert error_bf.value.code == 2
+    assert "POSSIBLE MATCH" in capsys.readouterr().out

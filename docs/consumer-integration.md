@@ -87,38 +87,48 @@ an independent publisher signature.
 Use the release as a pre-issuance risk control:
 
 1. Prefer `spki_sha256` (SHA-256 of DER SubjectPublicKeyInfo) for new integrations;
-   `key_hash` remains supported for `dwk_blocklists` compatibility.
-2. For zero-false-positive, cross-language screening without downloading the full CSV or
-   SQLite snapshot, decompress `compromised_spki_sha256.bin.zst` (or
-   `compromised_key_hashes.bin.zst`) and perform O(log N) binary search over its sorted
-   32-byte digests (or load them into a local hash set).
-3. Alternatively, test `key_hash` against `compromised_keys.bf` for a fast negative result
-   and confirm every Bloom Filter hit against the CSV or SQLite database from the same
-   immutable release.
+   `key_hash` follows the `dwk_blocklists` convention (`SHA-256(Modulus)` for RSA,
+   `SHA-256(XCoordinate)` for EC) and powers the fast Bloom Filter.
+2. **Two-stage screening (recommended for high-volume issuance)**:
+   - Stage 1 tests `key_hash` against `compromised_keys.bf` in memory. In normal traffic
+     nearly all keys miss in O(1) with zero disk or database I/O.
+   - Stage 2 runs **only on Bloom Filter hits**, querying the exact dataset from the same
+     immutable release (`compromised_keys.db`, `compromised_spki_sha256.bin`, or
+     `compromised_keys.csv.gz`) to confirm the hit and automatically clear Bloom Filter
+     false positives (~0.1%).
+3. Alternatively, for zero-false-positive single-stage lookup without running SQLite,
+   decompress `compromised_spki_sha256.bin.zst` and perform O(log N) binary search over its
+   sorted 32-byte digests (or load them into a local hash set).
 4. Inspect `crl_verification_status` and `cert_sig_verified` before applying automated
    rejection policies: an exact match establishes dataset inclusion of a CA `keyCompromise`
    revocation claim, and cryptographic authenticity when `crl_verification_status` is
-   `verified_ccadb_ca` / `verified_delegated_signer` and `cert_sig_verified = 1`. Route
-   `legacy_unverified` matches to security review unless independently verified.
+   `verified_ccadb_ca` / `verified_delegated_signer` and `cert_sig_verified = 1`. Use
+   `crl_evidence.csv.gz` (or join `crl_evidence` in SQLite via `evidence_crl_sha256`) to
+   retrieve the archived signed DER CRL on Internet Archive. Route `legacy_unverified`
+   matches to security review unless independently verified.
 5. Record the release tag, release digest, `spki_sha256` / `key_hash`, verification status,
    result, and policy action in the issuance audit trail.
 
 Fingerprints supported by this project:
 
-- `spki_sha256` (recommended): SHA-256 of raw DER SubjectPublicKeyInfo (binds algorithm,
-  parameters/exponent, and EC curve across RSA, EC, Ed25519, and Ed448).
-- `key_hash` (`dwk_blocklists` compatibility):
+- `spki_sha256` (recommended for exact screening): SHA-256 of raw DER SubjectPublicKeyInfo
+  (binds algorithm, parameters/exponent, and EC curve across RSA, EC, Ed25519, and Ed448).
+- `key_hash` (`dwk_blocklists` compatibility / Bloom Filter key):
   - RSA: SHA-256 of unsigned modulus bytes after leading zero bytes are removed.
   - EC: SHA-256 of the unsigned public-point X coordinate bytes after leading zero bytes
     are removed (does not bind curve OID; confirm via `spki_sha256` or `public_key`).
   - Ed25519 / Ed448: SHA-256 of DER SubjectPublicKeyInfo.
 
-`compromised-keys check` accepts CSRs, X.509 certificates, or PEM public keys. Pass
-`--exact-hashes compromised_spki_sha256.bin` or `--exact-db compromised_keys.db` for
-single-step zero-false-positive confirmation (and `--json` for automation). Exit code `0`
-means not listed, `2` means a match (or Bloom Filter possible match), and `1` means an
-input could not be checked. An unlisted key is not proof that the private key is safe, and
-unsupported key algorithms must not be treated as clean.
+`compromised-keys check` (and the library class `CompromisedKeyChecker`) accepts CSRs, X.509
+certificates, or PEM/DER public keys. By default it loads `compromised_keys.bf` and
+auto-discovers sibling exact files (`compromised_keys.db`, `compromised_spki_sha256.bin`,
+`compromised_keys.csv`, or `compromised_keys.csv.gz`) in the same directory so BF hits are
+automatically confirmed (pass `--exact-db` / `--exact-hashes` / `--exact-csv` to choose an
+explicit confirmation store, or `--bf-only` to disable confirmation). Exit code `0` means
+not listed (including cleared Bloom false positives), `2` means an exact match (or
+unconfirmed `--bf-only` possible match), and `1` means an input could not be checked. An
+unlisted key is not proof that the private key is safe, and unsupported key algorithms must
+not be treated as clean.
 
 For high-volume issuance, load the exact `key_hash` column into an indexed local store
 or service. Keep the Bloom Filter and exact data bound to the same release tag during

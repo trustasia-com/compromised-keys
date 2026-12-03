@@ -18,10 +18,11 @@ from compromised_keys.release_assets import (
 
 def _write_required_exports(export_dir: Path, data_manager, status="ready") -> dict:
     export_dir.mkdir(parents=True)
-    version = Exporter(str(export_dir)).export_all(data_manager.get_all_compromised_keys())
+    version = Exporter(str(export_dir)).export_all(
+        data_manager.get_all_compromised_keys(),
+        crl_evidence=data_manager.iter_crl_evidence(),
+    )
     stats = data_manager.get_db_stats()
-    (export_dir / "db_stats.json").write_text(json.dumps(stats))
-    (export_dir / "misses_report.json").write_text("{}\n")
     report = {
         "run_id": "test-run",
         "release": {"status": status},
@@ -72,17 +73,31 @@ def test_prepare_and_restore_release_round_trip(tmp_path, data_manager, sample_c
     assert manifest["sync_status"]["database_before"] == report["database_before"]
     assert check_database(restored)["integrity_check"] == "ok"
     assert check_database(restored)["tables"]["revoked_certs"] == len(sample_certs)
-    assert (output_dir / "compromised_keys.db.zst").is_file()
-    assert (output_dir / "db-manifest.json").is_file()
-    assert (output_dir / "SHA256SUMS").is_file()
+    assert {path.name for path in output_dir.iterdir()} == {
+        "compromised_keys.db.zst",
+        "compromised_keys.csv.gz",
+        "crl_evidence.csv.gz",
+        "compromised_spki_sha256.bin.zst",
+        "compromised_keys.bf",
+        "db-manifest.json",
+        "SHA256SUMS",
+    }
     csv_asset = output_dir / "compromised_keys.csv.gz"
     assert not (output_dir / "compromised_keys.csv").exists()
+    assert not (output_dir / "metadata.json").exists()
+    assert not (output_dir / "db_stats.json").exists()
+    assert not (output_dir / "misses_report.json").exists()
     assert (
         gzip.decompress(csv_asset.read_bytes())
         == (export_dir / "compromised_keys.csv").read_bytes()
     )
-    metadata = json.loads((output_dir / "metadata.json").read_text())
-    csv = metadata["files"]["csv"]
+    ev_csv_asset = output_dir / "crl_evidence.csv.gz"
+    assert (
+        gzip.decompress(ev_csv_asset.read_bytes()) == (export_dir / "crl_evidence.csv").read_bytes()
+    )
+    manifest_disk = json.loads((output_dir / "db-manifest.json").read_text())
+    assert "misses_report" in manifest_disk
+    csv = manifest_disk["files"]["csv"]
     assert csv["filename"] == csv_asset.name
     assert csv["sha256"] == hashlib.sha256(csv_asset.read_bytes()).hexdigest()
     assert (

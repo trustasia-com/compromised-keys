@@ -23,12 +23,17 @@ ASSETS = {
     DATABASE_FILENAME,
     MANIFEST_FILENAME,
     "compromised_keys.csv.gz",
+    "crl_evidence.csv.gz",
     "compromised_keys.bf",
-    "compromised_key_hashes.bin.zst",
     "compromised_spki_sha256.bin.zst",
+}
+
+LEGACY_DATA_LATEST_OBSOLETE = {
+    "compromised_keys.csv",
+    "compromised_key_hashes.bin.zst",
     "metadata.json",
-    "misses_report.json",
     "db_stats.json",
+    "misses_report.json",
 }
 
 
@@ -58,9 +63,24 @@ def verify_assets(directory: Path) -> dict:
     return checksums
 
 
+def _manifest_version(assets: Path) -> str:
+    manifest_path = assets / MANIFEST_FILENAME
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        version = manifest.get("version") or manifest.get("sync_status", {}).get("stages", {}).get(
+            "export", {}
+        ).get("version")
+        if version:
+            return validate_tag(version)
+    meta_path = assets / "metadata.json"
+    if meta_path.is_file():
+        return validate_tag(json.loads(meta_path.read_text(encoding="utf-8"))["version"])
+    raise ReleaseAssetError("Missing release version in manifest")
+
+
 def stage_release(assets: Path, root: Path, commit: str, repository: str) -> str:
     checksums = verify_assets(assets)
-    tag = validate_tag(json.loads((assets / "metadata.json").read_text())["version"])
+    tag = _manifest_version(assets)
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ReleaseAssetError("Publication requires a full source commit SHA")
     publication = {"tag": tag, "commit": commit, "repository": repository, "checksums": checksums}
@@ -85,9 +105,13 @@ def stage_release(assets: Path, root: Path, commit: str, repository: str) -> str
 
 def release_notes(tag: str, commit: str, assets: Path) -> str:
     """Render only aggregate statistics from the verified, retained release bundle."""
-    stats = json.loads((assets / "db_stats.json").read_text(encoding="utf-8"))
     manifest = json.loads((assets / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     report = manifest.get("sync_status", {})
+    stats_path = assets / "db_stats.json"
+    if stats_path.is_file():
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    else:
+        stats = report.get("database") or {}
     baseline = report.get("database_before", {})
 
     def count(value):
@@ -274,7 +298,7 @@ class GitHubPublisher:
         expected = set(checksums)
         remote_names = {a["name"] for a in release["assets"]}
         obsolete = remote_names - expected
-        if obsolete and not (tag == "data-latest" and obsolete == {"compromised_keys.csv"}):
+        if obsolete and not (tag == "data-latest" and obsolete <= LEGACY_DATA_LATEST_OBSOLETE):
             raise ReleaseAssetError(f"Unexpected assets in {tag}; manual review required")
         # Publish checksums last so rolling-alias readers can detect mixed versions.
         for name in sorted(expected, key=lambda name: (name == CHECKSUMS_FILENAME, name)):

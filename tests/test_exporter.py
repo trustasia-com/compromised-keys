@@ -76,8 +76,8 @@ def test_export_produces_consistent_csv_bloom_and_manifest(exporter, compromised
     datetime.fromisoformat(manifest["updated_at"].replace("Z", "+00:00"))
     for kind, path in (
         ("csv", exporter.csv_path),
+        ("crl_evidence_csv", exporter.crl_evidence_csv_path),
         ("bloom_filter", exporter.bf_path),
-        ("key_hashes_bin", exporter.key_hashes_bin_path),
         ("spki_hashes_bin", exporter.spki_hashes_bin_path),
     ):
         with open(path, "rb") as stream:
@@ -93,8 +93,8 @@ def test_custom_directory_contains_all_outputs(tmp_path, monkeypatch):
     Exporter(str(custom)).export_all([])
     assert {path.name for path in custom.iterdir()} == {
         "compromised_keys.csv",
+        "crl_evidence.csv",
         "compromised_keys.bf",
-        "compromised_key_hashes.bin",
         "compromised_spki_sha256.bin",
         "metadata.json",
     }

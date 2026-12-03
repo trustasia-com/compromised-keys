@@ -54,6 +54,12 @@ def pack_evidence_bundles(
     max_bytes = max_bundle_bytes or config.EVIDENCE_ARCHIVE_MAX_BYTES
     label = date_label or datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    pruned = data_manager.prune_unreferenced_unpacked_crl_evidence()
+    if pruned:
+        for digest in pruned:
+            (staging_dir / digest.lower()[:2] / f"{digest.lower()}.crl").unlink(missing_ok=True)
+        logger.info("Pruned %d superseded intermediate CRLs before packing", len(pruned))
+
     rows = data_manager.get_unpacked_crl_evidence()
     if not rows:
         logger.info("No unpacked CRL evidence records pending.")

@@ -87,11 +87,11 @@ retained by this workflow support publication retries.
 Keep this directory on persistent storage. Successful bundles receive a `published`
 marker and can be removed under your retention policy; retain and back up unpublished bundles.
 
-Each file gets up to six upload attempts, each capped at fifteen minutes. Remote digests
+Each file gets up to six upload attempts, each capped at 60 minutes. Remote digests
 are checked before retrying, so a completed upload is reused even after a lost response.
 API requests also get up to six attempts for network failures, server errors, and rate
 limits. Retry delays increase through 60, 120, 240, 300, and 300 seconds; permission and
-invalid-request errors fail immediately. The publication stage has a four-hour budget;
+invalid-request errors fail immediately. The publication stage has a five-hour budget;
 if it expires, the saved bundle can still be resumed. These settings are controlled by
 `RELEASE_REQUEST_ATTEMPTS`, `RELEASE_UPLOAD_ATTEMPTS`, `RELEASE_UPLOAD_TIMEOUT_SECONDS`,
 `RELEASE_RETRY_DELAY_SECONDS`, and `RELEASE_RETRY_MAX_DELAY_SECONDS` in both workflows.

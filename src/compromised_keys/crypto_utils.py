@@ -17,7 +17,7 @@ import json
 import logging
 import re
 from functools import lru_cache
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -238,13 +238,123 @@ def classify_validated_type(cert: x509.Certificate) -> Optional[str]:
     return None
 
 
+_KEY_USAGE_OID_DER = b"\x55\x1d\x0f"
+_CT_POISON_OID_DER = b"\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x03"
+
+
+def _read_der_tlv(data: bytes, offset: int) -> Tuple[int, bytes, int]:
+    """Read one DER TLV element returning (tag, content_bytes, next_offset)."""
+    if offset >= len(data):
+        raise ValueError("Unexpected end of DER data")
+    tag = data[offset]
+    pos = offset + 1
+    if (tag & 0x1F) == 0x1F:
+        raise ValueError("High-tag-number DER form not supported in certificate wrapper")
+    if pos >= len(data):
+        raise ValueError("Truncated DER length")
+    first_len = data[pos]
+    pos += 1
+    if first_len < 0x80:
+        length = first_len
+    elif first_len == 0x80:
+        raise ValueError("Indefinite-length BER encoding not supported")
+    else:
+        num_octets = first_len & 0x7F
+        if pos + num_octets > len(data):
+            raise ValueError("Truncated long-form DER length")
+        length = int.from_bytes(data[pos : pos + num_octets], "big")
+        pos += num_octets
+    end = pos + length
+    if end > len(data):
+        raise ValueError("DER element length exceeds buffer")
+    return tag, data[pos:end], end
+
+
+def iter_raw_cert_extensions(cert: x509.Certificate) -> List[Tuple[bytes, bool, bytes]]:
+    """Decode (oid_der_bytes, critical, extn_value_bytes) independently of cryptography's extension parser."""
+    der = cert.public_bytes(serialization.Encoding.DER)
+    tag, cert_seq, _ = _read_der_tlv(der, 0)
+    if tag != 0x30:
+        raise ValueError("Certificate is not a DER SEQUENCE")
+    tag, tbs_bytes, _ = _read_der_tlv(cert_seq, 0)
+    if tag != 0x30:
+        raise ValueError("TBSCertificate is not a DER SEQUENCE")
+
+    pos = 0
+    if pos < len(tbs_bytes) and tbs_bytes[pos] == 0xA0:
+        _, _, pos = _read_der_tlv(tbs_bytes, pos)
+    # Skip 6 mandatory fields: serialNumber, signature, issuer, validity, subject, spki.
+    for _ in range(6):
+        _, _, pos = _read_der_tlv(tbs_bytes, pos)
+
+    while pos < len(tbs_bytes):
+        tag, content, pos = _read_der_tlv(tbs_bytes, pos)
+        if tag != 0xA3:
+            continue
+        ext_seq_tag, ext_seq_bytes, _ = _read_der_tlv(content, 0)
+        if ext_seq_tag != 0x30:
+            raise ValueError("Extensions wrapper does not contain a SEQUENCE")
+        extensions: List[Tuple[bytes, bool, bytes]] = []
+        ext_pos = 0
+        while ext_pos < len(ext_seq_bytes):
+            item_tag, item_bytes, ext_pos = _read_der_tlv(ext_seq_bytes, ext_pos)
+            if item_tag != 0x30:
+                raise ValueError("Extension entry is not a SEQUENCE")
+            elem_pos = 0
+            oid_tag, oid_bytes, elem_pos = _read_der_tlv(item_bytes, elem_pos)
+            if oid_tag != 0x06:
+                raise ValueError("Extension entry missing OID")
+            critical = False
+            next_tag, next_bytes, elem_pos = _read_der_tlv(item_bytes, elem_pos)
+            if next_tag == 0x01:
+                critical = next_bytes != b"\x00"
+                next_tag, next_bytes, elem_pos = _read_der_tlv(item_bytes, elem_pos)
+            if next_tag != 0x04:
+                raise ValueError("Extension entry missing extnValue OCTET STRING")
+            extensions.append((oid_bytes, critical, next_bytes))
+        return extensions
+    return []
+
+
+def raw_cert_key_usage_crl_sign(cert: x509.Certificate) -> Optional[bool]:
+    """Decode KeyUsage.crl_sign directly from DER without triggering full extension parsing.
+
+    Returns None when KeyUsage is genuinely absent; returns False on explicit denial
+    or malformed KeyUsage encoding (fail-closed).
+    """
+    for oid_bytes, _critical, value_bytes in iter_raw_cert_extensions(cert):
+        if oid_bytes != _KEY_USAGE_OID_DER:
+            continue
+        try:
+            tag, bit_string, end = _read_der_tlv(value_bytes, 0)
+            if tag != 0x03 or end != len(value_bytes) or len(bit_string) < 2:
+                return False
+            unused_bits = bit_string[0]
+            payload = bit_string[1:]
+            total_bits = len(payload) * 8 - unused_bits
+            if unused_bits > 7 or total_bits <= 6:
+                return False
+            return bool(payload[0] & 0x02)
+        except ValueError:
+            return False
+    return None
+
+
 def is_precertificate(cert: x509.Certificate) -> bool:
     """Return whether a certificate has the critical CT poison extension."""
     try:
         extension = cert.extensions.get_extension_for_oid(ExtensionOID.PRECERT_POISON)
-    except EXTENSION_PARSE_ERRORS:
+        return extension.critical
+    except x509.ExtensionNotFound:
         return False
-    return extension.critical
+    except (ValueError, x509.DuplicateExtension, x509.UnsupportedGeneralNameType):
+        try:
+            for oid_bytes, critical, _value_bytes in iter_raw_cert_extensions(cert):
+                if oid_bytes == _CT_POISON_OID_DER:
+                    return critical
+        except ValueError:
+            return False
+        return False
 
 
 def parse_certificate(data: bytes) -> Optional[x509.Certificate]:

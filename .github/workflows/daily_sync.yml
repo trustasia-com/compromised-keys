@@ -215,24 +215,9 @@ jobs:
             > "$REPORT_DIR/sync.log" 2>&1
         timeout-minutes: 240
 
-      - name: Pack verified CRL evidence bundles (non-blocking)
-        if: inputs.publish_tag == '' && steps.sync.outcome == 'success'
-        continue-on-error: true
-        run: |
-          compromised-keys pack-evidence --remove-staged \
-            > "$REPORT_DIR/pack_evidence.json"
-        timeout-minutes: 30
-
       - name: Retain private CRL failure report
         if: ${{ !cancelled() && (steps.sync.outcome == 'success' || steps.sync.outcome == 'failure') }}
         run: compromised-keys crl-health --out "$REPORT_DIR/crl_failures.json"
-        timeout-minutes: 10
-
-      - name: Build public statistics
-        if: inputs.publish_tag == ''
-        run: |
-          compromised-keys analyze-misses > data/latest/misses_report.json
-          compromised-keys stats > data/latest/db_stats.json
         timeout-minutes: 10
 
       - name: Prepare and verify release assets

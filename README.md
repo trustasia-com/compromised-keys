@@ -126,10 +126,10 @@ Useful phase commands:
 | `crl-sync` | Select TLS-capable intermediate CRLs from CCADB, download them, and parse key-compromise revocations. |
 | `supplement --mode postgres` | Recover missing certificates from the public crt.sh PostgreSQL service. |
 | `ct-sync` | Query an optional compatible CT Provider. |
-| `export` | Regenerate CSV, Bloom Filter, and metadata from SQLite. |
-| `prepare-release` | Create a verified and checksummed data-release directory. |
+| `export` | Regenerate CSVs (`compromised_keys.csv`, `crl_evidence.csv`), Bloom Filter, sorted SPKI hash binary, and metadata from SQLite. |
+| `prepare-release` | Create a verified and checksummed 7-asset data-release directory. |
 | `restore-release` | Verify release checksums and atomically restore its SQLite database. |
-| `check <file>` | Screen CSRs, certificates, or public keys against the Bloom Filter or exact binary/SQLite stores. |
+| `check <file>` | Screen CSRs, certificates, or public keys via O(1) Bloom Filter fast-reject (`dwk_blocklists` hash) with automatic exact confirmation (`--exact-db` / `--exact-hashes` / `--exact-csv`). |
 | `validate-cert <cert>` | Validate a public certificate against an existing revoked record and CCADB CA signature. |
 | `backfill-evidence` | Backfill `spki_sha256`/curves, prune resolved `lookup_state`, and verify cached or live CRLs for historical records. |
 | `pack-evidence` | Pack staged verified CRL DERs into volume-capped ZIP bundles with JSON manifests. |
@@ -204,20 +204,22 @@ details. Optional-source degradation does not suppress other sources. See
 
 ## Data releases
 
-Each immutable `data-vYYYY.MM.DD.HHMM` release and the rolling `data-latest` alias contain:
+Each immutable `data-vYYYY.MM.DD.HHMM` release and the rolling `data-latest` alias contain 7 files:
 
-- `compromised_keys.db.zst`
-- `compromised_keys.csv.gz`
-- `compromised_keys.bf`
-- `compromised_spki_sha256.bin.zst`
-- `compromised_key_hashes.bin.zst`
-- `metadata.json`
-- `db-manifest.json`
+- `compromised_keys.db.zst` (full SQLite snapshot including `ca_certificates` and `crl_evidence` with Internet Archive URIs)
+- `compromised_keys.csv.gz` (compromised key dataset with `spki_sha256`, `key_hash`, verification status, and `evidence_crl_sha256`)
+- `crl_evidence.csv.gz` (lightweight CRL evidence index mapping `crl_sha256` to archived Internet Archive URLs)
+- `compromised_spki_sha256.bin.zst` (sorted 32-byte exact SPKI SHA-256 hash set)
+- `compromised_keys.bf` (`dwk_blocklists`-compatible Bloom Filter for O(1) fast-reject)
+- `db-manifest.json` (unified manifest: release version, file checksums/sizes, database integrity/stats, sync report, and missing-key breakdown)
 - `SHA256SUMS`
-- Missing-record and database statistics reports
 
-After verifying `SHA256SUMS`, decompress the CSV with `gzip -dk compromised_keys.csv.gz`.
-Release metadata includes SHA-256 digests for both the compressed asset and original CSV.
+Verified signed CRL evidence bundles (`evidence-YYYY-MM-DD-partNN.zip` + `.manifest.json`) are
+packed and uploaded weekly to Internet Archive via [archive_evidence.yml](.github/workflows/archive_evidence.yml)
+without slowing down daily releases. After verifying `SHA256SUMS`, decompress the CSVs with
+`gzip -dk compromised_keys.csv.gz crl_evidence.csv.gz`.
+Release metadata in `db-manifest.json` includes SHA-256 digests and sizes for both compressed
+assets and original exports.
 
 Restore a downloaded release with built-in checksum and SQLite integrity validation:
 

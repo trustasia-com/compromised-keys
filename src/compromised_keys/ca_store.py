@@ -13,6 +13,7 @@ from compromised_keys.crypto_utils import (
     EXTENSION_PARSE_ERRORS,
     normalize_issuer,
     parse_certificate,
+    raw_cert_key_usage_crl_sign,
     verify_certificate_issued_by,
 )
 
@@ -50,10 +51,17 @@ def _cert_can_sign_crl(cert: x509.Certificate) -> bool:
     try:
         ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
         return bool(ku.crl_sign)
-    except EXTENSION_PARSE_ERRORS:
-        # Legacy root/CA certificates without KeyUsage or unparseable non-KU extensions
-        # are allowed to attempt CRL signature verification against their public key.
+    except x509.ExtensionNotFound:
+        # Legacy root/CA certificates without KeyUsage are allowed to sign CRLs.
         return True
+    except (ValueError, x509.DuplicateExtension, x509.UnsupportedGeneralNameType):
+        # Decode KeyUsage independently so an unrelated malformed extension cannot bypass
+        # an explicit KeyUsage denying cRLSign.
+        try:
+            raw_crl_sign = raw_cert_key_usage_crl_sign(cert)
+        except ValueError:
+            return False
+        return True if raw_crl_sign is None else raw_crl_sign
 
 
 def _cert_ski_hex(cert: x509.Certificate) -> Optional[str]:

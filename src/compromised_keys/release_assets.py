@@ -14,7 +14,7 @@ from typing import Dict, Iterable, Optional
 from compromised_keys.atomic_io import sha256_file, utcnow_iso_z
 from compromised_keys.data_manager import SCHEMA_VERSION, DataManager
 from compromised_keys.exporter import (
-    KEY_HASHES_BIN_FILENAME,
+    CRL_EVIDENCE_CSV_FILENAME,
     SPKI_HASHES_BIN_FILENAME,
     Exporter,
 )
@@ -34,12 +34,10 @@ REQUIRED_TABLES = (
 )
 REQUIRED_EXPORTS = (
     "compromised_keys.csv",
+    CRL_EVIDENCE_CSV_FILENAME,
     "compromised_keys.bf",
-    KEY_HASHES_BIN_FILENAME,
     SPKI_HASHES_BIN_FILENAME,
     "metadata.json",
-    "misses_report.json",
-    "db_stats.json",
 )
 REQUIRED_COLUMNS = {
     "revoked_certs": {
@@ -352,7 +350,7 @@ def _public_report(value):
         return {
             key: _public_report(item)
             for key, item in value.items()
-            if key not in {"error", "last_error"}
+            if key not in {"error", "last_error", "ca_trust_store_error"}
         }
     if isinstance(value, list):
         return [_public_report(item) for item in value]
@@ -383,16 +381,16 @@ def _verify_release_run(snapshot: Path, metadata: Dict, report: Dict, export_dir
         or metadata.get("total_keys") != stats["total_with_public_key"]
     ):
         raise ReleaseAssetError("Database changed after synchronization; run sync again")
-    if json.loads((export_dir / "db_stats.json").read_text()) != stats:
-        raise ReleaseAssetError("Database statistics do not match the snapshot")
     # Equal counts alone cannot detect edits or swapped exports. Reproduce all data files via stream.
     with tempfile.TemporaryDirectory(prefix="verify-exports-", dir=snapshot.parent) as directory:
         verifier = Exporter(directory)
-        verifier.export_stream_artifacts(dm.iter_all_compromised_keys())
+        verifier.export_stream_artifacts(
+            dm.iter_all_compromised_keys(), crl_evidence=dm.iter_crl_evidence()
+        )
         for filename in (
             "compromised_keys.csv",
+            CRL_EVIDENCE_CSV_FILENAME,
             "compromised_keys.bf",
-            KEY_HASHES_BIN_FILENAME,
             SPKI_HASHES_BIN_FILENAME,
         ):
             if sha256_file(Path(directory) / filename) != sha256_file(export_dir / filename):
@@ -449,6 +447,33 @@ def _read_checksums(path: Path) -> Dict[str, str]:
         raise ReleaseAssetError(f"Invalid checksum manifest: {path}") from error
 
 
+def _compress_gzip_and_verify(source_path: Path, target_path: Path, expected_sha256: str) -> Dict:
+    """Deterministically gzip one export file and verify round-trip SHA-256."""
+    with (
+        source_path.open("rb") as source,
+        target_path.open("wb") as target,
+        gzip.GzipFile(filename="", mode="wb", fileobj=target, mtime=0) as compressor,
+    ):
+        shutil.copyfileobj(source, compressor, length=1024 * 1024)
+    restored_digest = hashlib.sha256()
+    with gzip.open(target_path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            restored_digest.update(chunk)
+    if restored_digest.hexdigest() != expected_sha256:
+        raise ReleaseAssetError(f"Compressed CSV does not match export: {source_path.name}")
+    return {
+        "filename": target_path.name,
+        "compression": "gzip",
+        "sha256": sha256_file(target_path),
+        "size_bytes": target_path.stat().st_size,
+        "uncompressed": {
+            "filename": source_path.name,
+            "sha256": expected_sha256,
+            "size_bytes": source_path.stat().st_size,
+        },
+    }
+
+
 def prepare_release(
     db_path: Path,
     export_dir: Path,
@@ -476,8 +501,8 @@ def prepare_release(
         metadata = json.loads((export_dir / "metadata.json").read_text(encoding="utf-8"))
         expected_files = {
             "csv": "compromised_keys.csv",
+            "crl_evidence_csv": CRL_EVIDENCE_CSV_FILENAME,
             "bloom_filter": "compromised_keys.bf",
-            "key_hashes_bin": KEY_HASHES_BIN_FILENAME,
             "spki_hashes_bin": SPKI_HASHES_BIN_FILENAME,
         }
         if set(metadata["files"]) != set(expected_files):
@@ -500,64 +525,53 @@ def prepare_release(
         create_snapshot(db_path, snapshot)
         _verify_release_run(snapshot, metadata, sync_status, export_dir)
         database_status = _sanitize_release_snapshot(snapshot)
+        misses_report = DataManager(str(snapshot)).get_misses_report()
         compressed = temporary / DATABASE_FILENAME
         compress_zstd(snapshot, compressed)
 
-        compressed_in_release = {
-            "compromised_keys.csv",
-            KEY_HASHES_BIN_FILENAME,
-            SPKI_HASHES_BIN_FILENAME,
-        }
-        for filename in REQUIRED_EXPORTS:
-            if filename not in compressed_in_release:
-                shutil.copy2(export_dir / filename, temporary / filename)
+        bf_source = export_dir / "compromised_keys.bf"
+        bf_asset = temporary / "compromised_keys.bf"
+        shutil.copy2(bf_source, bf_asset)
 
-        csv_source = export_dir / "compromised_keys.csv"
-        csv_asset = temporary / "compromised_keys.csv.gz"
-        with (
-            csv_source.open("rb") as source,
-            csv_asset.open("wb") as target,
-            gzip.GzipFile(filename="", mode="wb", fileobj=target, mtime=0) as compressor,
-        ):
-            shutil.copyfileobj(source, compressor, length=1024 * 1024)
-        restored_digest = hashlib.sha256()
-        with gzip.open(csv_asset, "rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                restored_digest.update(chunk)
-        if restored_digest.hexdigest() != metadata["files"]["csv"]["sha256"]:
-            raise ReleaseAssetError("Compressed CSV does not match export")
-        metadata["files"]["csv"] = {
-            "filename": csv_asset.name,
-            "compression": "gzip",
-            "sha256": sha256_file(csv_asset),
-            "size_bytes": csv_asset.stat().st_size,
-            "uncompressed": {
-                **metadata["files"]["csv"],
-                "size_bytes": csv_source.stat().st_size,
+        csv_meta = _compress_gzip_and_verify(
+            export_dir / "compromised_keys.csv",
+            temporary / "compromised_keys.csv.gz",
+            metadata["files"]["csv"]["sha256"],
+        )
+        ev_csv_meta = _compress_gzip_and_verify(
+            export_dir / CRL_EVIDENCE_CSV_FILENAME,
+            temporary / f"{CRL_EVIDENCE_CSV_FILENAME}.gz",
+            metadata["files"]["crl_evidence_csv"]["sha256"],
+        )
+        spki_source = export_dir / SPKI_HASHES_BIN_FILENAME
+        spki_asset = temporary / f"{SPKI_HASHES_BIN_FILENAME}.zst"
+        compress_zstd(spki_source, spki_asset)
+
+        release_files = {
+            "csv": csv_meta,
+            "crl_evidence_csv": ev_csv_meta,
+            "bloom_filter": {
+                **metadata["files"]["bloom_filter"],
+                "size_bytes": bf_asset.stat().st_size,
+            },
+            "spki_hashes_bin": {
+                "filename": spki_asset.name,
+                "compression": "zstd",
+                "sha256": sha256_file(spki_asset),
+                "size_bytes": spki_asset.stat().st_size,
+                "uncompressed": {
+                    **metadata["files"]["spki_hashes_bin"],
+                    "size_bytes": spki_source.stat().st_size,
+                },
             },
         }
-        for kind, raw_name in (
-            ("key_hashes_bin", KEY_HASHES_BIN_FILENAME),
-            ("spki_hashes_bin", SPKI_HASHES_BIN_FILENAME),
-        ):
-            bin_source = export_dir / raw_name
-            bin_asset = temporary / f"{raw_name}.zst"
-            compress_zstd(bin_source, bin_asset)
-            metadata["files"][kind] = {
-                "filename": bin_asset.name,
-                "compression": "zstd",
-                "sha256": sha256_file(bin_asset),
-                "size_bytes": bin_asset.stat().st_size,
-                "uncompressed": {
-                    **metadata["files"][kind],
-                    "size_bytes": bin_source.stat().st_size,
-                },
-            }
-        _write_json(temporary / "metadata.json", metadata)
 
         manifest = {
+            "version": metadata["version"],
             "schema_version": f"{SCHEMA_VERSION}.0",
             "generated_at": utcnow_iso_z(),
+            "total_keys": metadata["total_keys"],
+            "files": release_files,
             "database": {
                 "filename": DATABASE_FILENAME,
                 "sha256": sha256_file(snapshot),
@@ -567,6 +581,7 @@ def prepare_release(
                 **database_status,
             },
             "sync_status": _public_report(sync_status),
+            "misses_report": misses_report,
         }
         _write_json(temporary / MANIFEST_FILENAME, manifest)
         for suffix in ("", "-wal", "-shm", "-journal"):

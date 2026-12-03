@@ -21,14 +21,14 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, compromised-keys-sync]
     environment: data-production
-    timeout-minutes: 240
+    timeout-minutes: 300
     permissions:
       contents: write
     env:
       PUBLISH_TAG: ${{ inputs.publish_tag }}
       PYTHONUNBUFFERED: "1"
       RELEASE_UPLOAD_ATTEMPTS: "6"
-      RELEASE_UPLOAD_TIMEOUT_SECONDS: "900"
+      RELEASE_UPLOAD_TIMEOUT_SECONDS: "3600"
       RELEASE_REQUEST_ATTEMPTS: "6"
       RELEASE_RETRY_DELAY_SECONDS: "60"
       RELEASE_RETRY_MAX_DELAY_SECONDS: "300"

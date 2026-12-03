@@ -112,6 +112,11 @@ def cmd_export(args):
     from compromised_keys.exporter import Exporter
 
     dm = DataManager()
+    spki_stats = dm.backfill_spki_metadata()
+    if spki_stats.get("updated"):
+        logging.getLogger(__name__).info(
+            "Backfilled spki_sha256/ec_curve for %d records before export", spki_stats["updated"]
+        )
     exporter = Exporter()
     version = exporter.export_all(
         dm.iter_all_compromised_keys(), crl_evidence=dm.iter_crl_evidence()

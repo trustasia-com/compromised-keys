@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import sqlite3
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
@@ -13,14 +12,14 @@ from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from compromised_keys import config
-from compromised_keys.atomic_io import atomic_write, utcnow_iso_z
+from compromised_keys.atomic_io import atomic_write, sha256_file, utcnow_iso_z
 from compromised_keys.ca_store import CATrustStore, build_ca_certificate_records
 from compromised_keys.ct_client import CTClient
 from compromised_keys.data_manager import DataManager
 from compromised_keys.downloader import Downloader
 from compromised_keys.exporter import Exporter
 from compromised_keys.lookup import LookupOutcome
-from compromised_keys.parser import CCADBParser, CRLParser
+from compromised_keys.parser import CCADBParser, CRLParser, load_crl_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -57,16 +56,64 @@ def _worker_parse_crl(path: str, expected_ca_sha256: str, url: str) -> Dict:
     )
 
 
+def _ensure_crl_evidence_staged(
+    source_path: str, crl_sha256: str, evidence_dir: str
+) -> Tuple[bool, bool]:
+    """Durably copy a verified signed CRL DER into staging and confirm its SHA-256.
+
+    Returns (staged_ok, newly_staged). Never reports staged_ok=True unless the
+    target file exists on disk and hashes to crl_sha256.
+    """
+    digest = crl_sha256.lower()
+    staging_root = Path(evidence_dir) / "staging" / digest[:2]
+    target = staging_root / f"{digest}.crl"
+    if target.is_file():
+        try:
+            if sha256_file(target) == digest:
+                return True, False
+            target.unlink(missing_ok=True)
+        except OSError:
+            return False, False
+
+    try:
+        raw = Path(source_path).read_bytes()
+        if hashlib.sha256(raw).hexdigest() == digest:
+            der_bytes = raw
+        else:
+            _crl, der_bytes = load_crl_bytes(raw)
+            if hashlib.sha256(der_bytes).hexdigest() != digest:
+                logger.warning("CRL SHA-256 mismatch while staging %s", digest[:12])
+                return False, False
+        staging_root.mkdir(parents=True, exist_ok=True)
+        with atomic_write(target, "wb") as dst:
+            dst.write(der_bytes)
+        if sha256_file(target) != digest:
+            target.unlink(missing_ok=True)
+            return False, False
+        return True, True
+    except (OSError, ValueError) as error:
+        logger.warning("Failed to stage CRL evidence %s: %s", digest[:12], error)
+        target.unlink(missing_ok=True)
+        return False, False
+
+
 def _stage_crl_evidence(source_path: str, crl_sha256: str, evidence_dir: str) -> bool:
     """Copy a verified signed CRL DER into content-addressed staging directory."""
-    staging_root = Path(evidence_dir) / "staging" / crl_sha256[:2]
-    target = staging_root / f"{crl_sha256}.crl"
-    if target.is_file():
-        return False
-    staging_root.mkdir(parents=True, exist_ok=True)
-    with open(source_path, "rb") as src, atomic_write(target, "wb") as dst:
-        shutil.copyfileobj(src, dst, length=1024 * 1024)
-    return True
+    _ok, newly_staged = _ensure_crl_evidence_staged(source_path, crl_sha256, evidence_dir)
+    return newly_staged
+
+
+def _make_stage_callback(source_path: str, crl_sha256: str, evidence_dir: str):
+    """Build a pre-commit staging callback and capture flag for one CRL."""
+    newly_staged = [False]
+
+    def _callback() -> bool:
+        ok, created = _ensure_crl_evidence_staged(source_path, crl_sha256, evidence_dir)
+        if created:
+            newly_staged[0] = True
+        return ok
+
+    return _callback, newly_staged
 
 
 class SyncError(RuntimeError):
@@ -119,23 +166,18 @@ def backfill_from_cached_crls(
                 if ev["verification_status"] in {"invalid_signature", "missing_crl_sign_ku"}:
                     rejected += 1
                 continue
+            stage_cb, newly_staged = _make_stage_callback(
+                str(crl_path), parsed["crl_sha256"], ev_dir
+            )
             write_stats = data_manager.save_revoked_certs(
                 parsed["revoked_certs"],
                 crl_hash=parsed["raw_sha256"],
                 crl_evidence=ev,
                 conn=shared_conn,
+                on_new_evidence=stage_cb if ev["verified"] else None,
             )
             backfilled += write_stats.get("backfilled", 0)
-            if (
-                ev["verified"]
-                and (
-                    write_stats.get("inserted", 0)
-                    + write_stats.get("backfilled", 0)
-                    + write_stats.get("revocation_date_changed", 0)
-                )
-                > 0
-                and _stage_crl_evidence(str(crl_path), parsed["crl_sha256"], ev_dir)
-            ):
+            if newly_staged[0]:
                 captured += 1
     return {
         "ca_certs_available": len(ca_store),
@@ -356,11 +398,15 @@ class CompromisedKeysManager:
                                 if evidence["verified"]:
                                     stats["crl_verified_count"] += 1
 
+                                stage_cb, newly_staged = _make_stage_callback(
+                                    path, crl_sha256, evidence_dir
+                                )
                                 write_stats = self.data_manager.save_revoked_certs(
                                     revoked_certs,
                                     crl_hash=raw_sha256,
                                     crl_evidence=evidence,
                                     conn=shared_conn,
+                                    on_new_evidence=stage_cb if evidence["verified"] else None,
                                 )
                                 stats["total_revoked_found"] += len(revoked_certs)
                                 if isinstance(write_stats, dict):
@@ -369,18 +415,7 @@ class CompromisedKeysManager:
                                     stats["revocation_date_changed"] += write_stats.get(
                                         "revocation_date_changed", 0
                                     )
-                                    needs_evidence = (
-                                        evidence["verified"]
-                                        and (
-                                            write_stats.get("inserted", 0)
-                                            + write_stats.get("backfilled", 0)
-                                            + write_stats.get("revocation_date_changed", 0)
-                                        )
-                                        > 0
-                                    )
-                                    if needs_evidence and _stage_crl_evidence(
-                                        path, crl_sha256, evidence_dir
-                                    ):
+                                    if newly_staged[0]:
                                         stats["crl_evidence_captured"] += 1
                             except Exception as error:
                                 stats["crl_parse_errors"] += 1

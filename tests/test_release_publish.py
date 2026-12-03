@@ -308,3 +308,23 @@ def test_retry_settings_are_configurable(monkeypatch):
     monkeypatch.setenv("RELEASE_RETRY_DELAY_SECONDS", "0")
     with pytest.raises(ReleaseAssetError, match="positive integer"):
         GitHubPublisher(REPO)
+
+
+def test_verify_assets_accepts_legacy_v4_0_bundle_and_rejects_mixed_layouts(tmp_path):
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    for name in release_publish.LEGACY_ASSETS_V4_0:
+        (legacy_dir / name).write_text(json.dumps({"version": TAG, "name": name}))
+    _write_checksums(legacy_dir.iterdir(), legacy_dir / "SHA256SUMS")
+
+    checksums = release_publish.verify_assets(legacy_dir)
+    assert set(checksums) == release_publish.LEGACY_ASSETS_V4_0 | {"SHA256SUMS"}
+
+    # Mixing legacy and new layout assets must be rejected.
+    (legacy_dir / "crl_evidence.csv.gz").write_text("mixed\n")
+    _write_checksums(
+        [p for p in legacy_dir.iterdir() if p.name != "SHA256SUMS"],
+        legacy_dir / "SHA256SUMS",
+    )
+    with pytest.raises(ReleaseAssetError, match="Unexpected or missing"):
+        release_publish.verify_assets(legacy_dir)

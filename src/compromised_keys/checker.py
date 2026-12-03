@@ -124,9 +124,9 @@ class CompromisedKeyChecker:
                 parent = bf_file.parent
                 if (parent / "compromised_keys.db").is_file():
                     self.exact_db = str(parent / "compromised_keys.db")
-                elif (parent / "compromised_spki_sha256.bin").is_file():
+                if (parent / "compromised_spki_sha256.bin").is_file():
                     self.exact_hashes = str(parent / "compromised_spki_sha256.bin")
-                elif (parent / "compromised_keys.csv").is_file():
+                if (parent / "compromised_keys.csv").is_file():
                     self.exact_csv = str(parent / "compromised_keys.csv")
                 elif (parent / "compromised_keys.csv.gz").is_file():
                     self.exact_csv = str(parent / "compromised_keys.csv.gz")
@@ -137,6 +137,11 @@ class CompromisedKeyChecker:
             raise FileNotFoundError(f"Exact binary hash file not found: {self.exact_hashes}")
         if self.exact_csv and not Path(self.exact_csv).is_file():
             raise FileNotFoundError(f"Exact CSV file not found: {self.exact_csv}")
+        if self.bf is None and not self.has_exact_source:
+            raise ValueError(
+                "CompromisedKeyChecker requires at least one data source "
+                "(bf_path, exact_db, exact_hashes, or exact_csv)"
+            )
 
     def __enter__(self) -> CompromisedKeyChecker:
         return self
@@ -272,6 +277,11 @@ class CompromisedKeyChecker:
         elif self.exact_hashes:
             source = "exact_hashes"
             hit, matched_by, rows = self._confirm_hashes(key_hash, spki_sha256)
+            # SPKI binary omits modulus-only reuse (different RSA exponent / EC curve);
+            # fall back to sibling CSV when available before clearing a Bloom hit.
+            if not hit and self.exact_csv:
+                source = "exact_csv"
+                hit, matched_by, rows = self._confirm_csv(key_hash, spki_sha256)
         else:
             source = "exact_csv"
             hit, matched_by, rows = self._confirm_csv(key_hash, spki_sha256)

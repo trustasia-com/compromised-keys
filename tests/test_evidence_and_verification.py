@@ -1201,3 +1201,163 @@ def test_malformed_unrelated_extension_still_enforces_key_usage_and_ct_poison():
     ver = store.verify_crl(crl)
     assert ver.verified is False
     assert ver.status == "missing_crl_sign_ku"
+
+
+def test_checker_rejects_empty_configuration():
+    from compromised_keys.checker import CompromisedKeyChecker
+
+    with pytest.raises(ValueError, match="at least one data source"):
+        CompromisedKeyChecker()
+
+
+def test_checker_reused_rsa_modulus_falls_back_to_csv_when_spki_bin_misses(tmp_path):
+    from compromised_keys.checker import CompromisedKeyChecker
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_65537 = priv.public_key()
+    n = pub_65537.public_numbers().n
+    pub_reused_e17 = rsa.RSAPublicNumbers(e=17, n=n).public_key()
+
+    kh_65537, _, _ = compute_key_hash_from_public_key(pub_65537)
+    kh_e17, _, _ = compute_key_hash_from_public_key(pub_reused_e17)
+    assert kh_65537 == kh_e17
+    spki_65537 = compute_spki_sha256_from_public_key(pub_65537)
+    spki_e17 = compute_spki_sha256_from_public_key(pub_reused_e17)
+    assert spki_65537 != spki_e17
+
+    out_dir = tmp_path / "dist"
+    out_dir.mkdir()
+    exp = Exporter(str(out_dir))
+    exp.export_all(
+        [
+            {
+                "serial_number": "0b",
+                "issuer": "CN=Modulus Reuse Test",
+                "key_hash": kh_65537,
+                "spki_sha256": spki_65537,
+            }
+        ]
+    )
+
+    with CompromisedKeyChecker(bf_path=exp.bf_path) as checker:
+        assert checker.exact_hashes == exp.spki_hashes_bin_path
+        assert checker.exact_csv == exp.csv_path
+        res = checker.check_public_key(pub_reused_e17)
+        assert res.status == "exact_match"
+        assert res.bloom_hit is True
+        assert res.confirmed is True
+        assert res.false_positive_cleared is False
+        assert res.matched_by == "key_hash"
+        assert res.confirmation_source == "exact_csv"
+
+
+def test_cmd_export_backfills_spki_metadata_for_migrated_v3_db(tmp_path, monkeypatch):
+    pki = _build_pki()
+    db_path = tmp_path / "v3_migrated.db"
+    _create_legacy_v3_db(db_path, pki["leaf_cert"])
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr("compromised_keys.config.DB_PATH", str(db_path))
+    monkeypatch.setattr("compromised_keys.config.DATA_DIR", str(out_dir))
+
+    cli.main(["export"])
+
+    expected_spki = compute_spki_sha256_from_public_key(pki["leaf_cert"].public_key())
+    assert binary_hash_contains(out_dir / "compromised_spki_sha256.bin", expected_spki) is True
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("SELECT spki_sha256 FROM revoked_certs").fetchone()[0] == expected_spki
+
+
+def test_failed_staging_prevents_coalescing_and_aki_only_update_is_retained(tmp_path):
+    db_path = tmp_path / "safe_coalesce.db"
+    evidence_dir = tmp_path / "evidence"
+    staging_dir = evidence_dir / "staging"
+    dm = DataManager(str(db_path))
+
+    crl1_bytes = b"crl-predecessor-1"
+    crl1_sha = hashlib.sha256(crl1_bytes).hexdigest()
+    p1 = staging_dir / crl1_sha[:2] / f"{crl1_sha}.crl"
+    p1.parent.mkdir(parents=True, exist_ok=True)
+    p1.write_bytes(crl1_bytes)
+
+    def _ev(digest, num):
+        return {
+            "crl_sha256": digest,
+            "url": "https://ca.example.test/crl",
+            "issuer": "CN=Safe Coalesce CA",
+            "aki": "aa" * 20,
+            "this_update": f"2026-12-0{num}T00:00:00+00:00",
+            "crl_number": str(num),
+            "ca_cert_sha256": "cc" * 32,
+            "verification_status": "verified_ccadb_ca",
+            "chain_trusted": True,
+            "fetched_at": f"2026-12-0{num}T01:00:00+00:00",
+            "size_bytes": 17,
+        }
+
+    # Initial capture with missing AKI on serial 01.
+    dm.save_revoked_certs(
+        [{"serial_number": "01", "issuer": "CN=Safe Coalesce CA", "revocation_date": "2026-12-01"}],
+        crl_evidence=_ev(crl1_sha, 1),
+    )
+
+    # Replacement CRL 2 adds serial 02 (coalesce target for serial 01), but staging fails.
+    crl2_sha = hashlib.sha256(b"crl-replacement-2").hexdigest()
+    dm.save_revoked_certs(
+        [
+            {
+                "serial_number": "01",
+                "issuer": "CN=Safe Coalesce CA",
+                "revocation_date": "2026-12-01",
+            },
+            {
+                "serial_number": "02",
+                "issuer": "CN=Safe Coalesce CA",
+                "revocation_date": "2026-12-02",
+            },
+        ],
+        crl_evidence=_ev(crl2_sha, 2),
+        on_new_evidence=lambda: False,
+    )
+
+    with sqlite3.connect(db_path) as conn:
+        s1_ev = conn.execute(
+            "SELECT evidence_crl_sha256 FROM revoked_certs WHERE serial_number='01'"
+        ).fetchone()[0]
+        ev_rows = conn.execute("SELECT crl_sha256 FROM crl_evidence").fetchall()
+    assert s1_ev == crl1_sha
+    assert [r[0] for r in ev_rows] == [crl1_sha]
+
+    # Predecessor stays intact across pruning and packs safely.
+    manifests = pack_evidence_bundles(
+        dm, evidence_dir=str(evidence_dir), date_label="2026-12-03", remove_staged=False
+    )
+    assert [e["crl_sha256"] for e in manifests[0]["entries"]] == [crl1_sha]
+
+    # Re-create an unpacked CRL to verify AKI-only updates are never dropped when has_new_evidence=False.
+    crl3_sha = hashlib.sha256(b"crl-unpacked-3").hexdigest()
+    crl4_sha = hashlib.sha256(b"crl-aki-only-4").hexdigest()
+    dm.save_revoked_certs(
+        [{"serial_number": "03", "issuer": "CN=Safe Coalesce CA", "revocation_date": "2026-12-03"}],
+        crl_evidence=_ev(crl3_sha, 3),
+    )
+    dm.save_revoked_certs(
+        [
+            {
+                "serial_number": "03",
+                "issuer": "CN=Safe Coalesce CA",
+                "revocation_date": "2026-12-03",
+                "authority_key_identifier": "bb" * 20,
+            }
+        ],
+        crl_evidence=_ev(crl4_sha, 4),
+    )
+    with sqlite3.connect(db_path) as conn:
+        aki, ev_sha = conn.execute(
+            "SELECT authority_key_identifier, evidence_crl_sha256 FROM revoked_certs WHERE serial_number='03'"
+        ).fetchone()
+    assert aki == "bb" * 20
+    assert ev_sha == crl3_sha

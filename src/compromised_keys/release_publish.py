@@ -28,6 +28,20 @@ ASSETS = {
     "compromised_spki_sha256.bin.zst",
 }
 
+LEGACY_ASSETS_V4_0 = {
+    DATABASE_FILENAME,
+    MANIFEST_FILENAME,
+    "compromised_keys.csv.gz",
+    "compromised_keys.bf",
+    "compromised_key_hashes.bin.zst",
+    "compromised_spki_sha256.bin.zst",
+    "metadata.json",
+    "misses_report.json",
+    "db_stats.json",
+}
+
+ALLOWED_ASSET_SETS = (ASSETS, LEGACY_ASSETS_V4_0)
+
 LEGACY_DATA_LATEST_OBSOLETE = {
     "compromised_keys.csv",
     "compromised_key_hashes.bin.zst",
@@ -49,7 +63,8 @@ def validate_tag(tag: str) -> str:
 
 def verify_assets(directory: Path) -> dict:
     checksums = _read_checksums(directory / CHECKSUMS_FILENAME)
-    if set(checksums) != ASSETS or {p.name for p in directory.iterdir()} != ASSETS | {
+    asset_set = set(checksums)
+    if asset_set not in ALLOWED_ASSET_SETS or {p.name for p in directory.iterdir()} != asset_set | {
         CHECKSUMS_FILENAME
     }:
         raise ReleaseAssetError("Unexpected or missing publication assets")

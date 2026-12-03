@@ -2,7 +2,7 @@ import json
 import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from compromised_keys import config
 from compromised_keys.crypto_utils import extract_spki_metadata_from_hex, normalize_issuer
@@ -146,6 +146,10 @@ class DataManager:
         for col_name, col_def in crl_additions:
             if col_name not in existing_crl_cols:
                 cursor.execute(f"ALTER TABLE crl_status ADD COLUMN {col_name} {col_def}")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_revoked_evidence_crl "
+            "ON revoked_certs(evidence_crl_sha256)"
+        )
         logger.info("Schema v3 -> v4 migration complete.")
 
     @staticmethod
@@ -339,6 +343,10 @@ class DataManager:
             "CREATE INDEX IF NOT EXISTS idx_revoked_cleaned ON revoked_certs(cleaned_at)"
         )
         cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_revoked_evidence_crl "
+            "ON revoked_certs(evidence_crl_sha256)"
+        )
+        cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_lookup_due "
             "ON lookup_state(source, next_retry_after, last_outcome)"
         )
@@ -365,6 +373,7 @@ class DataManager:
         crl_hash: Optional[str] = None,
         crl_evidence: Optional[Dict] = None,
         conn: Optional[sqlite3.Connection] = None,
+        on_new_evidence: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, int]:
         """Persist CRL keyCompromise revocations without rewriting unchanged verified rows.
 
@@ -507,27 +516,23 @@ class DataManager:
                     and cur_ev_sha != ev_crl_sha256
                     and cur_ev_sha in unpacked_evidence_shas
                 )
+                if can_coalesce:
+                    coalesce_updates.append(
+                        (
+                            ev_status,
+                            ev_crl_sha256,
+                            ev_url,
+                            ev_this_update,
+                            ev_crl_number,
+                            ev_ca_sha256,
+                            ev_observed_at,
+                            now,
+                            sn,
+                            issuer,
+                        )
+                    )
 
                 if not (needs_aki or needs_backfill or rev_changed):
-                    if can_coalesce:
-                        coalesce_updates.append(
-                            (
-                                cur_rev_date,
-                                cur_first_rev or cur_rev_date or rev_date,
-                                cur_aki,
-                                cur_aki_source,
-                                now,
-                                ev_status,
-                                ev_crl_sha256,
-                                ev_url,
-                                ev_this_update,
-                                ev_crl_number,
-                                ev_ca_sha256,
-                                ev_observed_at,
-                                sn,
-                                issuer,
-                            )
-                        )
                     stats["unchanged"] += 1
                     continue
 
@@ -563,37 +568,26 @@ class DataManager:
                         )
                     )
                 else:
-                    if can_coalesce:
-                        coalesce_updates.append(
-                            (
-                                next_rev_date,
-                                next_first_rev,
-                                next_aki,
-                                next_aki_source,
-                                now,
-                                ev_status,
-                                ev_crl_sha256,
-                                ev_url,
-                                ev_this_update,
-                                ev_crl_number,
-                                ev_ca_sha256,
-                                ev_observed_at,
-                                sn,
-                                issuer,
-                            )
+                    plain_updates.append(
+                        (
+                            next_rev_date,
+                            next_first_rev,
+                            next_aki,
+                            next_aki_source,
+                            now,
+                            sn,
+                            issuer,
                         )
-                    else:
-                        plain_updates.append(
-                            (
-                                next_rev_date,
-                                next_first_rev,
-                                next_aki,
-                                next_aki_source,
-                                now,
-                                sn,
-                                issuer,
-                            )
-                        )
+                    )
+
+            has_new_evidence = (
+                stats["inserted"] > 0
+                or stats["backfilled"] > 0
+                or stats["revocation_date_changed"] > 0
+            )
+            staged_ok = True
+            if is_verified and ev_crl_sha256 and has_new_evidence and on_new_evidence is not None:
+                staged_ok = bool(on_new_evidence())
 
             if inserts:
                 cursor.executemany(
@@ -609,14 +603,6 @@ class DataManager:
                     """,
                     inserts,
                 )
-
-            has_new_evidence = (
-                stats["inserted"] > 0
-                or stats["backfilled"] > 0
-                or stats["revocation_date_changed"] > 0
-            )
-            if has_new_evidence and coalesce_updates:
-                backfill_updates.extend(coalesce_updates)
 
             if backfill_updates:
                 cursor.executemany(
@@ -653,7 +639,23 @@ class DataManager:
                     plain_updates,
                 )
 
-            if is_verified and ev_crl_sha256 and has_new_evidence:
+            if is_verified and ev_crl_sha256 and has_new_evidence and staged_ok:
+                if coalesce_updates:
+                    cursor.executemany(
+                        """
+                        UPDATE revoked_certs
+                        SET crl_verification_status = ?,
+                            evidence_crl_sha256 = ?,
+                            evidence_crl_url = ?,
+                            evidence_crl_this_update = ?,
+                            evidence_crl_number = ?,
+                            evidence_ca_cert_sha256 = ?,
+                            evidence_observed_at = ?,
+                            last_observed_at = ?
+                        WHERE serial_number = ? AND issuer = ?
+                        """,
+                        coalesce_updates,
+                    )
                 cursor.execute(
                     """
                     INSERT INTO crl_evidence (
@@ -970,20 +972,22 @@ class DataManager:
     def prune_unreferenced_unpacked_crl_evidence(self) -> List[str]:
         """Remove unpacked crl_evidence rows no longer referenced by any revoked_certs row."""
         with self._connect() as conn:
-            pruned = [
+            unpacked = [
                 row[0]
                 for row in conn.execute(
-                    """
-                    SELECT e.crl_sha256
-                    FROM crl_evidence e
-                    WHERE e.archive_bundle IS NULL
-                      AND NOT EXISTS (
-                          SELECT 1 FROM revoked_certs r
-                          WHERE r.evidence_crl_sha256 = e.crl_sha256
-                      )
-                    """
+                    "SELECT crl_sha256 FROM crl_evidence WHERE archive_bundle IS NULL"
                 ).fetchall()
             ]
+            if not unpacked:
+                return []
+            referenced = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT DISTINCT evidence_crl_sha256 FROM revoked_certs "
+                    "WHERE evidence_crl_sha256 IS NOT NULL"
+                ).fetchall()
+            }
+            pruned = [digest for digest in unpacked if digest not in referenced]
             if pruned:
                 conn.executemany(
                     "DELETE FROM crl_evidence WHERE crl_sha256 = ? AND archive_bundle IS NULL",

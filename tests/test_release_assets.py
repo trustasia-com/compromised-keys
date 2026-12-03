@@ -324,3 +324,41 @@ def test_restore_refuses_dangling_symlink(tmp_path):
     with pytest.raises(ReleaseAssetError, match="destination already exists"):
         restore_release(tmp_path / "assets", destination)
     assert destination.is_symlink()
+
+
+def test_release_sanitizes_ca_trust_store_error_in_manifest_and_db(tmp_path, data_manager):
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    version = Exporter(str(exports)).export_all(
+        data_manager.get_all_compromised_keys(), crl_evidence=data_manager.iter_crl_evidence()
+    )
+    stats = data_manager.get_db_stats()
+    leak_marker = "/runner/private/cache/ca_pems.csv"
+    report = {
+        "run_id": "run-with-ca-err",
+        "release": {"status": "ready"},
+        "database": stats,
+        "database_before": stats.copy(),
+        "stages": {
+            "crl": {"status": "ok", "ca_trust_store_error": f"OSError: {leak_marker}"},
+            "export": {"status": "ok", "version": version},
+        },
+    }
+    data_manager.start_sync_run(report["run_id"])
+    data_manager.finish_sync_run(report["run_id"], "ready", report)
+
+    output_dir = tmp_path / "release"
+    manifest = prepare_release(Path(data_manager.db_path), exports, output_dir, report)
+    assert "ca_trust_store_error" not in manifest["sync_status"]["stages"]["crl"]
+    assert leak_marker not in (output_dir / "db-manifest.json").read_text(encoding="utf-8")
+
+    restored = tmp_path / "restored.db"
+    restore_release(output_dir, restored)
+    with sqlite3.connect(restored) as conn:
+        saved_report = json.loads(
+            conn.execute(
+                "SELECT report_json FROM sync_runs WHERE run_id = ?", (report["run_id"],)
+            ).fetchone()[0]
+        )
+    assert "ca_trust_store_error" not in saved_report["stages"]["crl"]
+    assert leak_marker not in json.dumps(saved_report)

@@ -1129,3 +1129,75 @@ def test_two_stage_checker_bloom_fast_reject_confirm_and_false_positive_clear(
     assert out[0]["status"] == "not_listed"
     assert out[0]["bloom_hit"] is True
     assert out[0]["false_positive_cleared"] is True
+
+
+def test_malformed_unrelated_extension_still_enforces_key_usage_and_ct_poison():
+    from compromised_keys.crypto_utils import is_precertificate
+
+    now = datetime.now(timezone.utc)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "KU + Poison Fallback CA")])
+
+    def _build_cert(*, crl_sign: bool, with_poison: bool = False):
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(42)
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=365))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=False,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=crl_sign,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.UnrecognizedExtension(ExtensionOID.CERTIFICATE_POLICIES, b"\xff\x00"),
+                critical=False,
+            )
+        )
+        if with_poison:
+            builder = builder.add_extension(
+                x509.UnrecognizedExtension(ExtensionOID.PRECERT_POISON, b"\x05\x00"),
+                critical=True,
+            )
+        return builder.sign(key, hashes.SHA256())
+
+    no_crl_sign_cert = _build_cert(crl_sign=False)
+    yes_crl_sign_cert = _build_cert(crl_sign=True)
+    poison_cert = _build_cert(crl_sign=False, with_poison=True)
+
+    for c in (no_crl_sign_cert, yes_crl_sign_cert, poison_cert):
+        with pytest.raises(ValueError):
+            _ = c.extensions
+
+    assert _cert_can_sign_crl(no_crl_sign_cert) is False
+    assert _cert_can_sign_crl(yes_crl_sign_cert) is True
+    assert is_precertificate(poison_cert) is True
+    assert is_precertificate(no_crl_sign_cert) is False
+
+    crl = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(name)
+        .last_update(now - timedelta(hours=1))
+        .next_update(now + timedelta(days=7))
+        .sign(key, hashes.SHA256())
+    )
+    no_ku_der = no_crl_sign_cert.public_bytes(serialization.Encoding.DER)
+    store = CATrustStore.from_der_records(
+        [{"sha256_fp": hashlib.sha256(no_ku_der).hexdigest(), "cert_der": no_ku_der}]
+    )
+    ver = store.verify_crl(crl)
+    assert ver.verified is False
+    assert ver.status == "missing_crl_sign_ku"

@@ -68,9 +68,11 @@ jobs:
           fi
           mkdir -p "$EVIDENCE_DIR" "$REPORT_DIR"
           chmod 700 "$EVIDENCE_DIR" "$REPORT_DIR"
-          echo "COMPROMISED_KEYS_EVIDENCE_DIR=$EVIDENCE_DIR" >> "$GITHUB_ENV"
-          echo "COMPROMISED_KEYS_DB=$DB_PATH" >> "$GITHUB_ENV"
-          echo "REPORT_DIR=$REPORT_DIR" >> "$GITHUB_ENV"
+          {
+            echo "COMPROMISED_KEYS_EVIDENCE_DIR=$EVIDENCE_DIR"
+            echo "COMPROMISED_KEYS_DB=$DB_PATH"
+            echo "REPORT_DIR=$REPORT_DIR"
+          } >> "$GITHUB_ENV"
 
       - name: Install package
         run: |

@@ -350,7 +350,7 @@ def _public_report(value):
         return {
             key: _public_report(item)
             for key, item in value.items()
-            if key not in {"error", "last_error"}
+            if key not in {"error", "last_error", "ca_trust_store_error"}
         }
     if isinstance(value, list):
         return [_public_report(item) for item in value]

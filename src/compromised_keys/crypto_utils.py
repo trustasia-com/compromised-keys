@@ -34,6 +34,13 @@ VALIDATED_TYPE_BY_POLICY_OID = {
     "2.23.140.1.1": "EV",
 }
 
+EXTENSION_PARSE_ERRORS = (
+    x509.ExtensionNotFound,
+    ValueError,
+    x509.DuplicateExtension,
+    x509.UnsupportedGeneralNameType,
+)
+
 
 @lru_cache(maxsize=4096)
 def normalize_issuer(issuer_str: str) -> str:
@@ -100,7 +107,7 @@ def certificate_matches_record(cert: x509.Certificate, record: dict) -> bool:
             if actual.key_identifier != bytes.fromhex(aki):
                 return False
         return True
-    except (ValueError, TypeError, KeyError, x509.ExtensionNotFound):
+    except (TypeError, KeyError, *EXTENSION_PARSE_ERRORS):
         return False
 
 
@@ -209,7 +216,7 @@ def classify_validated_type(cert: x509.Certificate) -> Optional[str]:
     """Classify a certificate using CA/B Forum validation policy OIDs."""
     try:
         policies = cert.extensions.get_extension_for_class(x509.CertificatePolicies).value
-    except x509.ExtensionNotFound:
+    except EXTENSION_PARSE_ERRORS:
         return None
 
     matches = {
@@ -235,7 +242,7 @@ def is_precertificate(cert: x509.Certificate) -> bool:
     """Return whether a certificate has the critical CT poison extension."""
     try:
         extension = cert.extensions.get_extension_for_oid(ExtensionOID.PRECERT_POISON)
-    except x509.ExtensionNotFound:
+    except EXTENSION_PARSE_ERRORS:
         return False
     return extension.critical
 

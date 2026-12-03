@@ -9,6 +9,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
 from compromised_keys.ca_store import CATrustStore, extract_crl_metadata
+from compromised_keys.crypto_utils import EXTENSION_PARSE_ERRORS
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +224,7 @@ class CRLParser:
                     reason = revoked_cert.extensions.get_extension_for_class(
                         x509.CRLReason
                     ).value.reason
-                except x509.ExtensionNotFound:
+                except EXTENSION_PARSE_ERRORS:
                     continue
 
                 if reason == x509.ReasonFlags.key_compromise:

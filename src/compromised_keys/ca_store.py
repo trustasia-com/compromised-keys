@@ -10,6 +10,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 
 from compromised_keys.crypto_utils import (
+    EXTENSION_PARSE_ERRORS,
     normalize_issuer,
     parse_certificate,
     verify_certificate_issued_by,
@@ -49,15 +50,16 @@ def _cert_can_sign_crl(cert: x509.Certificate) -> bool:
     try:
         ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
         return bool(ku.crl_sign)
-    except x509.ExtensionNotFound:
-        # Legacy root/CA certificates without KeyUsage are allowed to sign CRLs.
+    except EXTENSION_PARSE_ERRORS:
+        # Legacy root/CA certificates without KeyUsage or unparseable non-KU extensions
+        # are allowed to attempt CRL signature verification against their public key.
         return True
 
 
 def _cert_ski_hex(cert: x509.Certificate) -> Optional[str]:
     try:
         return cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value.digest.hex()
-    except x509.ExtensionNotFound:
+    except EXTENSION_PARSE_ERRORS:
         return None
 
 
@@ -67,7 +69,7 @@ def _cert_aki_hex(cert: x509.Certificate) -> Optional[str]:
             x509.AuthorityKeyIdentifier
         ).value.key_identifier
         return kid.hex() if kid else None
-    except x509.ExtensionNotFound:
+    except EXTENSION_PARSE_ERRORS:
         return None
 
 
@@ -80,11 +82,11 @@ def extract_crl_metadata(crl: x509.CertificateRevocationList) -> Dict[str, Optio
             x509.AuthorityKeyIdentifier
         ).value.key_identifier
         aki_hex = aki_val.hex() if aki_val else None
-    except x509.ExtensionNotFound:
+    except EXTENSION_PARSE_ERRORS:
         aki_hex = None
     try:
         crl_num = str(crl.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number)
-    except x509.ExtensionNotFound:
+    except EXTENSION_PARSE_ERRORS:
         crl_num = None
     return {
         "issuer": crl.issuer.rfc4514_string(),
@@ -153,7 +155,13 @@ def build_ca_certificate_records(
         if not fp:
             continue
         der = pems_by_fp.get(fp)
-        cert = x509.load_der_x509_certificate(der) if der else None
+        cert = None
+        if der:
+            try:
+                cert = x509.load_der_x509_certificate(der)
+            except ValueError:
+                logger.warning("Skipping invalid DER for CCADB CA %s", fp[:12])
+                der = None
         subject_dn = cert.subject.rfc4514_string() if cert else ""
         norm_subject = normalize_issuer(subject_dn) if subject_dn else ""
         ski = _cert_ski_hex(cert) if cert else None

@@ -309,6 +309,18 @@ class Downloader:
             )
         return records
 
+    @staticmethod
+    def _has_required_ccadb_columns(filepath: str) -> bool:
+        try:
+            with open(filepath, newline="", encoding="utf-8-sig") as handle:
+                reader = csv.reader(handle)
+                header = next(reader, None)
+        except (OSError, csv.Error, UnicodeError):
+            return False
+        if not header:
+            return False
+        return set(CCADB_CACHE_FIELDS).issubset(header)
+
     def download_ccadb_records(self, url: str = "") -> Optional[str]:
         """Fetch the paginated CCADB API and return a normalized local snapshot."""
         url = url or config.CCADB_API_URL
@@ -323,8 +335,13 @@ class Downloader:
             and os.path.getsize(filepath) > 0
             and time.time() - os.path.getmtime(filepath) < cache_ttl
         ):
-            logger.info("Using cached CCADB API snapshot at %s", filepath)
-            return filepath
+            if self._has_required_ccadb_columns(filepath):
+                logger.info("Using cached CCADB API snapshot at %s", filepath)
+                return filepath
+            logger.info(
+                "Cached CCADB API snapshot at %s is missing required schema columns; refreshing",
+                filepath,
+            )
 
         start_decade = config.CCADB_API_START_DECADE
         end_decade = config.CCADB_API_END_DECADE

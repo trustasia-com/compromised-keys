@@ -13,10 +13,16 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtensionOID, NameOID
 
 from compromised_keys import cli
-from compromised_keys.ca_store import CATrustStore, build_ca_certificate_records
+from compromised_keys.ca_store import (
+    CATrustStore,
+    _cert_aki_hex,
+    _cert_can_sign_crl,
+    _cert_ski_hex,
+    build_ca_certificate_records,
+)
 from compromised_keys.cert_validator import CertValidator
 from compromised_keys.crypto_utils import (
     compute_key_hash_from_public_key,
@@ -667,3 +673,186 @@ def test_prepare_and_restore_release_succeeds_from_wal_database(tmp_path):
         count = conn.execute("SELECT count(*) FROM revoked_certs").fetchone()[0]
     assert mode.lower() == "delete"
     assert count == 1
+
+
+def test_ca_store_handles_malformed_certificate_extensions():
+    now = datetime.now(timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Malformed Ext Legacy CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(9001)
+        .not_valid_before(now - timedelta(days=30))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            # Invalid DER inside CertificatePolicies triggers ValueError on lazy cert.extensions load.
+            x509.UnrecognizedExtension(ExtensionOID.CERTIFICATE_POLICIES, b"\xff\x00"),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_der = ca_cert.public_bytes(serialization.Encoding.DER)
+    ca_fp = ca_cert.fingerprint(hashes.SHA256()).hex()
+
+    with pytest.raises(ValueError):
+        _ = ca_cert.extensions
+
+    assert _cert_ski_hex(ca_cert) is None
+    assert _cert_aki_hex(ca_cert) is None
+    assert _cert_can_sign_crl(ca_cert) is True
+
+    pki = _build_pki()
+    root_fp = pki["root_cert"].fingerprint(hashes.SHA256()).hex()
+    root_der = pki["root_cert"].public_bytes(serialization.Encoding.DER)
+    rows = [
+        {
+            "SHA-256 Fingerprint": ca_fp,
+            "Salesforce Record ID": "malformed-1",
+            "CA Owner": "Legacy Owner",
+            "Certificate Name": "Malformed Ext Legacy CA",
+            "Certificate Record Type": "Root Certificate",
+            "Parent SHA-256 Fingerprint": "",
+            "TLS Capable": "True",
+            "Mozilla Status": "Included",
+        },
+        {
+            "SHA-256 Fingerprint": root_fp,
+            "Salesforce Record ID": "root-1",
+            "CA Owner": "Test CA",
+            "Certificate Name": "Test Root CA",
+            "Certificate Record Type": "Root Certificate",
+            "Parent SHA-256 Fingerprint": "",
+            "TLS Capable": "True",
+            "Mozilla Status": "Included",
+        },
+    ]
+    records = build_ca_certificate_records(rows, {ca_fp: ca_der, root_fp: root_der})
+    assert len(records) == 2
+
+    crl = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(ca_name)
+        .last_update(now - timedelta(hours=1))
+        .next_update(now + timedelta(days=7))
+        .sign(ca_key, hashes.SHA256())
+    )
+    store = CATrustStore.from_der_records(records)
+    assert len(store) == 2
+    ver = store.verify_crl(crl)
+    assert ver.verified is True
+    assert ver.ca_cert_sha256 == ca_fp
+
+
+def test_ccadb_cache_refreshes_when_new_columns_missing(tmp_path, monkeypatch):
+    import csv
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    stale_csv = cache_dir / "ccadb_api_all_certificate_records.csv"
+    stale_csv.write_text(
+        "Salesforce Record ID,CA Owner,Certificate Name,SHA-256 Fingerprint,TLS Capable,"
+        "Certificate Record Type,JSON Array of All Full CRL URLs,JSON Array of Partitioned CRLs\n"
+        'id1,Owner,Cert,abcd,True,Intermediate Certificate,["https://ca.example.test/crl"],[]\n',
+        encoding="utf-8",
+    )
+
+    dl = Downloader(cache_dir=str(cache_dir))
+
+    sample_record = {
+        "CertificateInformation": {
+            "CCADBUniqueID": "001",
+            "CAOwner": "Test CA",
+            "CertificateName": "Test Inter",
+            "CertificateRecordType": "Intermediate Certificate",
+        },
+        "CertificateData": {
+            "SHA256Fingerprint": "AA" * 32,
+            "ParentSHA256Fingerprint": "BB" * 32,
+            "TechnicallyConstrained": False,
+        },
+        "PertainingToCertificatesIssued": {
+            "JSONArrayOfAllFullCRLURLs": ["https://ca.example.test/new.crl"],
+            "JSONArrayOfPartitionedCRLs": [],
+        },
+        "Capabilities": {
+            "TLSCapable": "True",
+            "SMIMECapable": "False",
+            "CodeSigningCapable": "False",
+        },
+        "RootStoreStatus": {"MozillaStatus": "Included"},
+        "RevocationInformation": {"RevocationStatus": "Not Revoked"},
+    }
+
+    calls = []
+
+    def fake_partition(_session, _url, decade):
+        calls.append(decade)
+        return [sample_record] if decade == 2020 else []
+
+    monkeypatch.setattr(dl, "_download_ccadb_partition", fake_partition)
+
+    refreshed_path = dl.download_ccadb_records()
+    assert refreshed_path == str(stale_csv)
+    assert len(calls) > 0
+    with open(refreshed_path, newline="", encoding="utf-8-sig") as handle:
+        headers = next(csv.reader(handle))
+    assert "Parent SHA-256 Fingerprint" in headers
+    assert "Mozilla Status" in headers
+
+
+def test_crl_sync_reports_ca_trust_store_error_on_degradation(tmp_path, monkeypatch):
+    import csv
+
+    from compromised_keys.downloader import CCADB_CACHE_FIELDS
+
+    db_path = tmp_path / "sync.db"
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    csv_path = cache_dir / "ccadb_api_all_certificate_records.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CCADB_CACHE_FIELDS)
+        writer.writeheader()
+        writer.writerow(
+            {
+                "Salesforce Record ID": "001",
+                "CA Owner": "Test CA",
+                "Certificate Name": "Test Inter",
+                "SHA-256 Fingerprint": "aa" * 32,
+                "Parent SHA-256 Fingerprint": "",
+                "TLS Capable": "True",
+                "SMIME Capable": "False",
+                "Code Signing Capable": "False",
+                "Technically Constrained": "False",
+                "Mozilla Status": "Included",
+                "Chrome Status": "",
+                "Apple Status": "",
+                "Microsoft Status": "",
+                "Revocation Status": "",
+                "Certificate Record Type": "Intermediate Certificate",
+                "JSON Array of All Full CRL URLs": '["https://ca.example.test/test.crl"]',
+                "JSON Array of Partitioned CRLs": "[]",
+            }
+        )
+
+    monkeypatch.setattr("compromised_keys.config.DB_PATH", str(db_path))
+    monkeypatch.setattr("compromised_keys.config.CACHE_DIR", str(cache_dir))
+
+    mgr = CompromisedKeysManager(evidence_dir=str(tmp_path / "evidence"))
+    monkeypatch.setattr(mgr.downloader, "download_ccadb_records", lambda: str(csv_path))
+
+    def boom():
+        raise RuntimeError("ccadb pem fetch unavailable")
+
+    async def fake_download_groups(_groups, force_reparse=False):
+        return []
+
+    monkeypatch.setattr(mgr.downloader, "download_ccadb_pems", boom)
+    monkeypatch.setattr(mgr.downloader, "download_crl_groups", fake_download_groups)
+
+    stats = asyncio.run(mgr.crl_sync_only(verify_signatures=True))
+    assert stats["ca_certificates_loaded"] == 0
+    assert "RuntimeError: ccadb pem fetch unavailable" in stats["ca_trust_store_error"]

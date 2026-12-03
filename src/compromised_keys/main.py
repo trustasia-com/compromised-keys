@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -94,7 +95,10 @@ def backfill_from_cached_crls(
     checked = 0
     rejected = 0
     data_manager.enable_wal()
-    with sqlite3.connect(data_manager.db_path) as shared_conn:
+    with (
+        contextlib.closing(sqlite3.connect(data_manager.db_path, timeout=30.0)) as shared_conn,
+        shared_conn,
+    ):
         for url, info in cache_state.items():
             url_hash = hashlib.sha256(url.encode()).hexdigest()
             crl_path = cache_root / f"crl_{url_hash}.crl"
@@ -150,6 +154,7 @@ class CompromisedKeysManager:
         self.ct_enabled = ct_provider is not None or bool(config.CT_SERVER_HOST)
         self.exporter = Exporter()
         self.evidence_dir = evidence_dir or config.EVIDENCE_DIR
+        self._last_ca_sync_error: Optional[str] = None
 
     # ------------------------------------------------------------------
     # CCADB CA trust store & CRL phase
@@ -167,6 +172,7 @@ class CompromisedKeysManager:
 
     def _sync_ca_trust_store(self, ccadb_csv_path: str) -> int:
         """Download CCADB CA PEMs (cached) and update the SQLite ca_certificates trust store."""
+        self._last_ca_sync_error = None
         download_pems = getattr(self.downloader, "download_ccadb_pems", None)
         upsert_cas = getattr(self.data_manager, "upsert_ca_certificates", None)
         if not callable(download_pems) or not callable(upsert_cas):
@@ -176,6 +182,7 @@ class CompromisedKeysManager:
         try:
             pems_by_fp = download_pems()
             if not pems_by_fp:
+                self._last_ca_sync_error = "empty_ccadb_pem_fetch"
                 existing = self.data_manager.get_ca_certificates(with_der_only=True)
                 if existing:
                     logger.warning(
@@ -189,6 +196,7 @@ class CompromisedKeysManager:
             logger.info("Synchronized %d CCADB CA certificates into trust store", count)
             return count
         except Exception as error:
+            self._last_ca_sync_error = f"{type(error).__name__}: {error}"
             logger.warning("CCADB CA PEM sync degraded (using cached store if present): %s", error)
             get_cas = getattr(self.data_manager, "get_ca_certificates", None)
             return len(get_cas(with_der_only=True)) if callable(get_cas) else 0
@@ -242,6 +250,9 @@ class CompromisedKeysManager:
 
         if verify_sigs:
             stats["ca_certificates_loaded"] = self._sync_ca_trust_store(ccadb_path)
+            ca_sync_error = getattr(self, "_last_ca_sync_error", None)
+            if ca_sync_error:
+                stats["ca_trust_store_error"] = ca_sync_error
 
         sources = scope.crl_sources
         stats.update(

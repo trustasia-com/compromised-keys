@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives import hashes
 
 from compromised_keys import config
 from compromised_keys.crypto_utils import (
+    EXTENSION_PARSE_ERRORS,
     classify_validated_type,
     extract_cert_key_details,
     get_cert_validity,
@@ -252,7 +253,7 @@ class SearchAPICTProvider(BaseCTProvider):
             cert_aki = cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value
             if cert_aki.key_identifier is None or cert_aki.key_identifier.hex() != aki_hex:
                 return identity, LookupOutcome.IDENTITY_MISMATCH, None
-        except x509.ExtensionNotFound:
+        except EXTENSION_PARSE_ERRORS:
             return identity, LookupOutcome.IDENTITY_MISMATCH, None
 
         cert_sig_verified = None

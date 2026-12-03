@@ -151,7 +151,7 @@ class GitHubPublisher:
         settings = {
             "request_attempts": ("RELEASE_REQUEST_ATTEMPTS", 6),
             "upload_attempts": ("RELEASE_UPLOAD_ATTEMPTS", 6),
-            "upload_timeout": ("RELEASE_UPLOAD_TIMEOUT_SECONDS", 900),
+            "upload_timeout": ("RELEASE_UPLOAD_TIMEOUT_SECONDS", 3600),
             "retry_delay": ("RELEASE_RETRY_DELAY_SECONDS", 60),
             "retry_max_delay": ("RELEASE_RETRY_MAX_DELAY_SECONDS", 300),
         }

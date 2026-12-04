@@ -8,7 +8,10 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Collection
+from datetime import datetime
 from pathlib import Path
+from typing import List, Optional
 
 from compromised_keys.release_assets import (
     CHECKSUMS_FILENAME,
@@ -17,6 +20,16 @@ from compromised_keys.release_assets import (
     ReleaseAssetError,
     _read_checksums,
     sha256_file,
+)
+from compromised_keys.runner_retention import (
+    DEFAULT_RETENTION_DAYS,
+    retention_days_from_env,
+)
+from compromised_keys.runner_retention import (
+    prune_old_reports as _prune_old_reports,
+)
+from compromised_keys.runner_retention import (
+    prune_retained_releases as _prune_retained_releases,
 )
 
 ASSETS = {
@@ -49,6 +62,43 @@ LEGACY_DATA_LATEST_OBSOLETE = {
     "db_stats.json",
     "misses_report.json",
 }
+
+
+def _retention_days_from_env(default: int = DEFAULT_RETENTION_DAYS) -> int:
+    try:
+        return retention_days_from_env(default)
+    except ValueError as error:
+        raise ReleaseAssetError(str(error)) from error
+
+
+def prune_retained_releases(
+    root: Path,
+    *,
+    retain_days: int = DEFAULT_RETENTION_DAYS,
+    keep_tags: Collection[str] = (),
+    now: Optional[datetime] = None,
+) -> List[str]:
+    """Remove expired published/superseded release bundles and stale staging dirs."""
+    try:
+        return _prune_retained_releases(root, retain_days=retain_days, keep_tags=keep_tags, now=now)
+    except ValueError as error:
+        raise ReleaseAssetError(str(error)) from error
+
+
+def prune_old_reports(
+    reports_root: Path,
+    *,
+    retain_days: int = DEFAULT_RETENTION_DAYS,
+    keep_names: Collection[str] = (),
+    now: Optional[datetime] = None,
+) -> List[str]:
+    """Remove runner report directories older than retain_days."""
+    try:
+        return _prune_old_reports(
+            reports_root, retain_days=retain_days, keep_names=keep_names, now=now
+        )
+    except ValueError as error:
+        raise ReleaseAssetError(str(error)) from error
 
 
 class PermanentGitHubError(ReleaseAssetError):
@@ -410,25 +460,61 @@ def publish_bundle(root: Path, tag: str, repository: str):
         else:
             publisher.publish("data-latest", commit, bundle / "assets", checksums, notes)
     (bundle / "published").touch()
+    removed = prune_retained_releases(
+        root,
+        retain_days=_retention_days_from_env(),
+        keep_tags={tag},
+    )
+    if removed:
+        print(f"Pruned {len(removed)} retained release(s): {', '.join(removed)}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["stage", "publish"])
+    parser.add_argument("mode", choices=["stage", "publish", "prune"])
     parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--repo", required=True)
+    parser.add_argument("--repo")
     parser.add_argument("--assets", type=Path)
     parser.add_argument("--commit")
     parser.add_argument("--tag")
+    parser.add_argument("--retain-days", type=int, default=None)
+    parser.add_argument("--reports-root", type=Path, default=None)
+    parser.add_argument("--keep-tag", action="append", default=[])
+    parser.add_argument("--keep-report", action="append", default=[])
     args = parser.parse_args()
+    if args.mode in {"stage", "publish"} and not args.repo:
+        parser.error("--repo is required for stage and publish")
     if args.mode == "stage":
         if args.assets is None or args.commit is None:
             parser.error("stage requires --assets and --commit")
         print(stage_release(args.assets, args.root, args.commit, args.repo))
-    else:
+    elif args.mode == "publish":
         if args.tag is None:
             parser.error("publish requires --tag")
         publish_bundle(args.root, args.tag, args.repo)
+    else:
+        retain_days = _retention_days_from_env() if args.retain_days is None else args.retain_days
+        removed_releases = prune_retained_releases(
+            args.root,
+            retain_days=retain_days,
+            keep_tags={tag for tag in args.keep_tag if tag},
+        )
+        print(
+            f"Pruned {len(removed_releases)} retained release(s) "
+            f"(retain_days={retain_days}): {', '.join(removed_releases) if removed_releases else 'none'}",
+            flush=True,
+        )
+        if args.reports_root is not None:
+            removed_reports = prune_old_reports(
+                args.reports_root,
+                retain_days=retain_days,
+                keep_names={name for name in args.keep_report if name},
+            )
+            print(
+                f"Pruned {len(removed_reports)} report dir(s) "
+                f"(retain_days={retain_days}): {', '.join(removed_reports) if removed_reports else 'none'}",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

@@ -48,6 +48,7 @@ jobs:
       RELEASE_REQUEST_ATTEMPTS: "6"
       RELEASE_RETRY_DELAY_SECONDS: "60"
       RELEASE_RETRY_MAX_DELAY_SECONDS: "300"
+      RELEASE_RETENTION_DAYS: "7"
       PUBLISH_TAG: ${{ inputs.publish_tag }}
 
     steps:
@@ -94,28 +95,31 @@ jobs:
             fi
           fi
           AVAILABLE_KB=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 {print $4}')
-          if [ "${AVAILABLE_KB:-0}" -lt 15728640 ]; then
-            echo "::error::At least 15 GiB of free runner disk is required."
+          if [ "${AVAILABLE_KB:-0}" -lt 1048576 ]; then
+            echo "::error::At least 1 GiB of temporary runner disk is required to prepare pruning."
             exit 1
           fi
-          echo "Runner free space: $((AVAILABLE_KB / 1024)) MiB"
-          echo "COMPROMISED_KEYS_CACHE_DIR=$RUNNER_TOOL_CACHE/compromised-keys-crl-cache" >> "$GITHUB_ENV"
           EVIDENCE_DIR="$RUNNER_TOOL_CACHE/compromised-keys-evidence"
           mkdir -p "$EVIDENCE_DIR"
           chmod 700 "$EVIDENCE_DIR"
-          echo "COMPROMISED_KEYS_EVIDENCE_DIR=$EVIDENCE_DIR" >> "$GITHUB_ENV"
-          REPORT_DIR="$RUNNER_TOOL_CACHE/compromised-keys-reports/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          REPORTS_ROOT="$RUNNER_TOOL_CACHE/compromised-keys-reports"
+          REPORT_DIR="$REPORTS_ROOT/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$REPORT_DIR"
-          chmod 700 "$REPORT_DIR"
-          echo "REPORT_DIR=$REPORT_DIR" >> "$GITHUB_ENV"
+          chmod 700 "$REPORTS_ROOT" "$REPORT_DIR"
           STATE_DIR="$RUNNER_TOOL_CACHE/compromised-keys-state"
           mkdir -p "$STATE_DIR"
           chmod 700 "$STATE_DIR"
-          echo "COMPROMISED_KEYS_DB=$STATE_DIR/compromised_keys.db" >> "$GITHUB_ENV"
           RELEASE_ROOT="$RUNNER_TOOL_CACHE/compromised-keys-releases"
           mkdir -p "$RELEASE_ROOT"
           chmod 700 "$RELEASE_ROOT"
-          echo "RELEASE_ROOT=$RELEASE_ROOT" >> "$GITHUB_ENV"
+          {
+            echo "COMPROMISED_KEYS_CACHE_DIR=$RUNNER_TOOL_CACHE/compromised-keys-crl-cache"
+            echo "COMPROMISED_KEYS_EVIDENCE_DIR=$EVIDENCE_DIR"
+            echo "REPORTS_ROOT=$REPORTS_ROOT"
+            echo "REPORT_DIR=$REPORT_DIR"
+            echo "COMPROMISED_KEYS_DB=$STATE_DIR/compromised_keys.db"
+            echo "RELEASE_ROOT=$RELEASE_ROOT"
+          } >> "$GITHUB_ENV"
 
       - name: Install package
         run: |
@@ -125,6 +129,26 @@ jobs:
           python -m pip install ".[postgres,release]"
           echo "$RUNNER_TEMP/compromised-keys-venv/bin" >> "$GITHUB_PATH"
         timeout-minutes: 15
+
+      - name: Prune expired runner retention and check disk space
+        run: |
+          set -euo pipefail
+          PRUNE_ARGS=(
+            --root "$RELEASE_ROOT"
+            --reports-root "$REPORTS_ROOT"
+            --retain-days "$RELEASE_RETENTION_DAYS"
+            --keep-report "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          )
+          if [ -n "$PUBLISH_TAG" ]; then
+            PRUNE_ARGS+=(--keep-tag "$PUBLISH_TAG")
+          fi
+          python -m compromised_keys.release_publish prune "${PRUNE_ARGS[@]}"
+          AVAILABLE_KB=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 {print $4}')
+          if [ "${AVAILABLE_KB:-0}" -lt 15728640 ]; then
+            echo "::error::At least 15 GiB of free runner disk is required (available: $((AVAILABLE_KB / 1024)) MiB)."
+            exit 1
+          fi
+          echo "Runner free space: $((AVAILABLE_KB / 1024)) MiB"
 
       - name: Restore verified history
         if: inputs.publish_tag == ''

@@ -27,7 +27,7 @@ It must never run untrusted pull-request code or share a runner with general CI.
 
 The runner needs outbound HTTPS for GitHub, CCADB, CT, and CRL endpoints, and outbound
 TCP 5432 for crt.sh PostgreSQL. Preinstall GitHub CLI and Python 3.14 (including pip
-and venv), available as `python3.14`. Provide at least 5 GiB of free temporary disk
+and venv), available as `python3.14`. Provide at least 15 GiB of free runner disk
 and a reliable connection to `uploads.github.com:443` for publishing assets.
 
 ## First data release
@@ -85,7 +85,12 @@ inputs and will repeat sync if that was the original mode. The old `publish_tag`
 the preferred recovery path. Missing or corrupt bundles fail immediately; only versions
 retained by this workflow support publication retries.
 Keep this directory on persistent storage. Successful bundles receive a `published`
-marker and can be removed under your retention policy; retain and back up unpublished bundles.
+marker and are retained for `RELEASE_RETENTION_DAYS` days (default `7`; set `0` to
+disable automatic pruning). Both publication completion and the pre-sync runner check
+automatically prune expired published or superseded release bundles, stale `.staging-*`
+directories, and expired report directories under `compromised-keys-reports/`, while
+always keeping the latest published bundle and any newer unpublished bundles ready for
+recovery.
 
 Each file gets up to six upload attempts, each capped at 60 minutes. Remote digests
 are checked before retrying, so a completed upload is reused even after a lost response.

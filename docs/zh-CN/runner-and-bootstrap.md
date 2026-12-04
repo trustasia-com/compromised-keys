@@ -22,7 +22,7 @@
 
 Runner 需要访问 GitHub、CCADB、CT 和各 CRL 地址的 HTTPS，并通过 TCP 5432 连接 crt.sh
 PostgreSQL。需预装 GitHub CLI 和可通过 `python3.14` 调用的 Python 3.14（含 pip、venv），
-临时磁盘至少保留 5 GiB。上传数据需能稳定访问 `uploads.github.com:443`。
+runner 磁盘至少保留 15 GiB 可用空间。上传数据需能稳定访问 `uploads.github.com:443`。
 
 job 另有 `main` 分支限制，防止手工分派其他分支进入内部 runner。依赖安装在每次任务的
 独立虚拟环境中。CRL 缓存位于 `$RUNNER_TOOL_CACHE/compromised-keys-crl-cache`，不在
@@ -71,8 +71,8 @@ gh workflow run publish_release.yml --ref main \
 旧的 **Daily Data Sync** `publish_tag` 参数仍保留用于兼容，推荐使用独立工作流。
 不要用普通的 **Re-run jobs** 代替该模式：它会沿用原始参数，原先是完整同步就仍然完整同步。
 版本目录不存在或摘要不一致时直接报错。只有采用此流程生成的版本才可通过此入口重试。
-专用 runner 必须保留这个目录；上传成功后会生成 `published` 标记，可按内部保留策略清理
-已发布目录，尚未发布的目录应保留并备份。
+专用 runner 必须保留这个目录；上传成功后会生成 `published` 标记，默认保留
+`RELEASE_RETENTION_DAYS` 天（默认 `7` 天；设为 `0` 可关闭自动清理）。每次发布完成以及每日同步开始前都会自动清理超过保留期的已发布/已被更新版本替代的历史发布包、陈旧 `.staging-*` 临时目录以及 `compromised-keys-reports/` 中的过期报告目录，同时始终保留最新一次成功发布的包以及更新的待重试未发布包。
 
 每个文件最多上传 6 次，每次上传最多等待 60 分钟。API 请求遇到网络故障、服务端错误和限流时
 也最多尝试 6 次，重试间隔依次为 60、120、240、300、300 秒；权限和请求参数错误直接报错。

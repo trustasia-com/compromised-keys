@@ -87,10 +87,12 @@ retained by this workflow support publication retries.
 Keep this directory on persistent storage. Successful bundles receive a `published`
 marker and are retained for `RELEASE_RETENTION_DAYS` days (default `7`; set `0` to
 disable automatic pruning). Both publication completion and the pre-sync runner check
-automatically prune expired published or superseded release bundles, stale `.staging-*`
-directories, and expired report directories under `compromised-keys-reports/`, while
-always keeping the latest published bundle and any newer unpublished bundles ready for
-recovery.
+(before the 15 GiB disk check and package install, using stdlib Python) automatically
+prune expired published or superseded release bundles, stale `.staging-*` directories,
+and expired report directories under `compromised-keys-reports/`, while always keeping
+the latest published bundle and any newer unpublished bundles ready for recovery. CRL
+evidence (`compromised-keys-evidence/`), `compromised-keys-state/`, and
+`compromised-keys-crl-cache/` are never modified by release retention pruning.
 
 Each file gets up to six upload attempts, each capped at 60 minutes. Remote digests
 are checked before retrying, so a completed upload is reused even after a lost response.

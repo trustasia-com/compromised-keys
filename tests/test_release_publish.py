@@ -509,3 +509,52 @@ def test_cli_prune_mode(monkeypatch, tmp_path, capsys):
     assert not (releases / "data-v2020.01.01.0000").exists()
     assert (releases / "data-v2020.01.02.0000").exists()
     assert not old_report.exists()
+
+
+def test_runner_retention_cli_stdlib_and_preserves_evidence(tmp_path):
+    tool_cache = tmp_path / "tool_cache"
+    releases = tool_cache / "compromised-keys-releases"
+    reports = tool_cache / "compromised-keys-reports"
+    evidence_staging = tool_cache / "compromised-keys-evidence" / "staging" / "ab"
+    evidence_bundles = tool_cache / "compromised-keys-evidence" / "bundles"
+    releases.mkdir(parents=True)
+    reports.mkdir(parents=True)
+    evidence_staging.mkdir(parents=True)
+    evidence_bundles.mkdir(parents=True)
+
+    _make_release_dir(releases, "data-v2020.01.01.0000", published=True)
+    _make_release_dir(releases, "data-v2020.01.02.0000", published=True)
+    old_report = reports / "888-1"
+    old_report.mkdir()
+    os.utime(old_report, (0, 0))
+    crl_file = evidence_staging / ("ab" * 32 + ".crl")
+    crl_file.write_bytes(b"crl-bytes")
+    bundle_file = evidence_bundles / "evidence-2026-12-03-part01.zip"
+    bundle_file.write_bytes(b"zip-bytes")
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "compromised_keys.runner_retention",
+            "--root",
+            str(releases),
+            "--reports-root",
+            str(reports),
+            "--retain-days",
+            "7",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert "Pruned 1 retained release(s)" in proc.stdout
+    assert "Pruned 1 report dir(s)" in proc.stdout
+    assert not (releases / "data-v2020.01.01.0000").exists()
+    assert (releases / "data-v2020.01.02.0000").exists()
+    assert not old_report.exists()
+    assert crl_file.read_bytes() == b"crl-bytes"
+    assert bundle_file.read_bytes() == b"zip-bytes"

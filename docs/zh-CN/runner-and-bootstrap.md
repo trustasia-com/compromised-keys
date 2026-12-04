@@ -72,7 +72,13 @@ gh workflow run publish_release.yml --ref main \
 不要用普通的 **Re-run jobs** 代替该模式：它会沿用原始参数，原先是完整同步就仍然完整同步。
 版本目录不存在或摘要不一致时直接报错。只有采用此流程生成的版本才可通过此入口重试。
 专用 runner 必须保留这个目录；上传成功后会生成 `published` 标记，默认保留
-`RELEASE_RETENTION_DAYS` 天（默认 `7` 天；设为 `0` 可关闭自动清理）。每次发布完成以及每日同步开始前都会自动清理超过保留期的已发布/已被更新版本替代的历史发布包、陈旧 `.staging-*` 临时目录以及 `compromised-keys-reports/` 中的过期报告目录，同时始终保留最新一次成功发布的包以及更新的待重试未发布包。
+`RELEASE_RETENTION_DAYS` 天（默认 `7` 天；设为 `0` 可关闭自动清理）。每次发布完成
+以及每日同步的 15 GiB 空间检查前（仅依赖 Python 标准库，无需先安装依赖）都会自动
+清理超过保留期的已发布/已被更新版本替代的历史发布包、陈旧 `.staging-*` 临时目录以及
+`compromised-keys-reports/` 中的过期报告目录，同时始终保留最新一次成功发布的包以及
+更新的待重试未发布包；未归档与已归档的 CRL 证据（`compromised-keys-evidence/`）、
+运行库（`compromised-keys-state/`）与 CRL 缓存（`compromised-keys-crl-cache/`）均不会
+被自动清理触及。
 
 每个文件最多上传 6 次，每次上传最多等待 60 分钟。API 请求遇到网络故障、服务端错误和限流时
 也最多尝试 6 次，重试间隔依次为 60、120、240、300、300 秒；权限和请求参数错误直接报错。

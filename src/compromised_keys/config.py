@@ -49,9 +49,14 @@ CRL_VERIFY_SIGNATURES = os.environ.get("COMPROMISED_KEYS_VERIFY_CRL", "true").lo
 
 # Evidence archival settings
 EVIDENCE_ARCHIVE_MAX_BYTES = int(
-    os.environ.get("EVIDENCE_ARCHIVE_MAX_BYTES", str(2 * 1024 * 1024 * 1024))
+    os.environ.get("EVIDENCE_ARCHIVE_MAX_BYTES", str(100 * 1024 * 1024))
 )
 IA_ITEM_PREFIX = os.environ.get("IA_ITEM_PREFIX", "trustasia-compromised-keys-evidence")
+IA_UPLOAD_MAX_ATTEMPTS = int(os.environ.get("IA_UPLOAD_MAX_ATTEMPTS", "12"))
+IA_UPLOAD_BASE_DELAY_SECONDS = int(os.environ.get("IA_UPLOAD_BASE_DELAY_SECONDS", "30"))
+IA_UPLOAD_MAX_DELAY_SECONDS = int(os.environ.get("IA_UPLOAD_MAX_DELAY_SECONDS", "300"))
+IA_CAPACITY_WAIT_SECONDS = int(os.environ.get("IA_CAPACITY_WAIT_SECONDS", "3600"))
+IA_INTER_BUNDLE_DELAY_SECONDS = int(os.environ.get("IA_INTER_BUNDLE_DELAY_SECONDS", "5"))
 
 # CT query settings
 CT_BATCH_SIZE = int(os.environ.get("CT_BATCH_SIZE", "1000"))

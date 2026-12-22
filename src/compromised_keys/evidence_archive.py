@@ -12,6 +12,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -23,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 _BUNDLE_DATE_RE = re.compile(r"evidence-(\d{4}-\d{2})-\d{2}-part\d+\.zip$")
 _BUNDLE_NAME_RE = re.compile(r"^evidence-\d{4}-\d{2}-\d{2}-part\d+\.zip$")
+_IA_ITEM_PATH_RE = re.compile(
+    r"^/download/[A-Za-z0-9._-]+/(evidence-\d{4}-\d{2}-\d{2}-part\d+\.zip)$"
+)
 IA_USER_AGENT = (
     "trustasia-compromised-keys/1.0 (+https://github.com/trustasia-com/compromised-keys)"
 )
@@ -513,6 +517,10 @@ def stage_pending_bundles_for_upload(
     base_dir = Path(evidence_dir or config.EVIDENCE_DIR)
     bundles_dir = base_dir / "bundles"
     out_path = Path(out_dir)
+    if out_path.resolve() == bundles_dir.resolve():
+        raise ValueError(
+            "Staging output directory must be distinct from the local bundles directory"
+        )
     out_path.mkdir(parents=True, exist_ok=True)
 
     with data_manager._connect() as conn:
@@ -696,11 +704,17 @@ def record_archived_bundles(
         reported_sha = (entry.get("bundle_sha256") or "").lower()
         if not _BUNDLE_NAME_RE.fullmatch(bundle_name):
             raise ValueError(f"Invalid archived bundle name: {bundle_name}")
+        parsed_url = urlsplit(bundle_url)
+        path_match = _IA_ITEM_PATH_RE.fullmatch(parsed_url.path)
         if (
-            not bundle_url.startswith("https://archive.org/download/")
-            or not bundle_url.endswith(f"/{bundle_name}")
-            or ".." in bundle_url
+            parsed_url.scheme != "https"
+            or parsed_url.netloc != "archive.org"
+            or parsed_url.query
+            or parsed_url.fragment
+            or ".." in parsed_url.path
             or any(ch.isspace() for ch in bundle_url)
+            or path_match is None
+            or path_match.group(1) != bundle_name
         ):
             raise ValueError(f"Invalid Internet Archive bundle URL for {bundle_name}: {bundle_url}")
 

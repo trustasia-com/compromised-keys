@@ -916,6 +916,17 @@ def test_ia_relay_stage_upload_record_and_security_guards(monkeypatch, tmp_path)
     )
     assert len(manifests) == 2
 
+    # Security guard: reject staging directly into the local bundles directory (even via symlink).
+    with pytest.raises(ValueError, match="must be distinct"):
+        stage_pending_bundles_for_upload(
+            dm, str(evidence_dir), out_dir=str(evidence_dir / "bundles")
+        )
+    bundles_symlink = tmp_path / "bundles_link"
+    bundles_symlink.symlink_to(evidence_dir / "bundles")
+    with pytest.raises(ValueError, match="must be distinct"):
+        stage_pending_bundles_for_upload(dm, str(evidence_dir), out_dir=str(bundles_symlink))
+    assert (evidence_dir / "bundles" / manifests[0]["bundle"]).is_file()
+
     staged = stage_pending_bundles_for_upload(dm, str(evidence_dir), out_dir=str(relay_dir))
     assert staged["bundle_count"] == 2
     assert (relay_dir / "pending_bundles.json").is_file()
@@ -961,25 +972,31 @@ def test_ia_relay_stage_upload_record_and_security_guards(monkeypatch, tmp_path)
     )
     assert uploaded["uploaded_bundles"] == 2
 
-    # Security guard: reject invalid URL / traversal / checksum mismatch.
-    bad_url_file = tmp_path / "bad_url.json"
-    bad_url_file.write_text(
-        json.dumps(
-            {
-                "dry_run": False,
-                "bundles": [
-                    {
-                        "bundle": "evidence-2026-12-20-part01.zip",
-                        "bundle_sha256": manifests[0]["bundle_sha256"],
-                        "url": "https://evil.example/download/evidence-2026-12-20-part01.zip",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="Invalid Internet Archive bundle URL"):
-        record_archived_bundles(dm, str(bad_url_file), str(evidence_dir))
+    # Security guard: reject invalid URL / fragment / query / traversal / checksum mismatch.
+    for bad_url in (
+        "https://evil.example/download/evidence-2026-12-20-part01.zip",
+        "https://archive.org/download/item#/evidence-2026-12-20-part01.zip",
+        "https://archive.org/download/item?x=/evidence-2026-12-20-part01.zip",
+        "https://archive.org/download/item/other/evidence-2026-12-20-part01.zip",
+    ):
+        bad_url_file = tmp_path / "bad_url.json"
+        bad_url_file.write_text(
+            json.dumps(
+                {
+                    "dry_run": False,
+                    "bundles": [
+                        {
+                            "bundle": "evidence-2026-12-20-part01.zip",
+                            "bundle_sha256": manifests[0]["bundle_sha256"],
+                            "url": bad_url,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Invalid Internet Archive bundle URL"):
+            record_archived_bundles(dm, str(bad_url_file), str(evidence_dir))
 
     bad_sha_file = tmp_path / "bad_sha.json"
     bad_sha_file.write_text(

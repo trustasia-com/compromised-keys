@@ -290,12 +290,14 @@ jobs:
 
       - name: Download archived results artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        continue-on-error: true
+        continue-on-error: ${{ needs.upload.result != 'success' }}
         with:
           name: archived-crl-evidence-results
           path: ${{ runner.temp }}/archived-results
 
       - name: Record verified archive URIs in SQLite
+        env:
+          UPLOAD_RESULT: ${{ needs.upload.result }}
         run: |
           set -euo pipefail
           RESULT_FILE="$RUNNER_TEMP/archived-results/archived_results.json"
@@ -303,6 +305,9 @@ jobs:
             compromised-keys record-archived-evidence --input "$RESULT_FILE" \
               > "$REPORT_DIR/record_archived_evidence.json"
             cat "$REPORT_DIR/record_archived_evidence.json"
+          elif [ "$UPLOAD_RESULT" = "success" ]; then
+            echo "::error::archived_results.json artifact is missing after successful upload."
+            exit 1
           else
             echo "No archived_results.json artifact found; skipping URI recording."
           fi

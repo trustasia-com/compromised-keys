@@ -590,6 +590,61 @@ def cmd_archive_evidence(args):
     print(json.dumps(result, indent=2, sort_keys=True))
 
 
+def cmd_stage_pending_evidence(args):
+    """Stage unarchived local CRL evidence bundles & manifests for relay upload."""
+    setup_logging(args.verbose, args.quiet)
+    import json
+
+    from compromised_keys.data_manager import DataManager
+    from compromised_keys.evidence_archive import stage_pending_bundles_for_upload
+
+    dm = DataManager()
+    result = stage_pending_bundles_for_upload(
+        dm,
+        evidence_dir=args.evidence_dir or "",
+        out_dir=args.out_dir,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
+def cmd_upload_evidence_bundles(args):
+    """Upload staged CRL evidence bundles to Internet Archive without SQLite access."""
+    setup_logging(args.verbose, args.quiet)
+    import json
+
+    from compromised_keys.evidence_archive import upload_staged_bundles_to_internet_archive
+
+    try:
+        result = upload_staged_bundles_to_internet_archive(
+            args.bundles_dir,
+            item_prefix=args.item_prefix or "",
+            dry_run=args.dry_run,
+            result_path=args.result_out or "",
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        if getattr(args, "verbose", False):
+            logging.getLogger(__name__).exception("Upload failed")
+        raise SystemExit(f"Error: {error}") from error
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
+def cmd_record_archived_evidence(args):
+    """Verify uploaded bundle results against local manifests and record IA URIs in SQLite."""
+    setup_logging(args.verbose, args.quiet)
+    import json
+
+    from compromised_keys.data_manager import DataManager
+    from compromised_keys.evidence_archive import record_archived_bundles
+
+    dm = DataManager()
+    result = record_archived_bundles(
+        dm,
+        args.input,
+        evidence_dir=args.evidence_dir or "",
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="compromised-keys",
@@ -880,6 +935,41 @@ def build_parser():
     p_arch.add_argument("-q", "--quiet", action="store_true")
     p_arch.set_defaults(func=cmd_archive_evidence)
 
+    # stage-pending-evidence
+    p_stage_ev = subparsers.add_parser(
+        "stage-pending-evidence",
+        help="Stage unarchived local CRL evidence bundles for relay upload",
+    )
+    p_stage_ev.add_argument("--out-dir", required=True)
+    p_stage_ev.add_argument("--evidence-dir", default="")
+    p_stage_ev.add_argument("-v", "--verbose", action="store_true")
+    p_stage_ev.add_argument("-q", "--quiet", action="store_true")
+    p_stage_ev.set_defaults(func=cmd_stage_pending_evidence)
+
+    # upload-evidence-bundles
+    p_upload_ev = subparsers.add_parser(
+        "upload-evidence-bundles",
+        help="Upload staged CRL evidence bundles to Internet Archive (no SQLite required)",
+    )
+    p_upload_ev.add_argument("--bundles-dir", required=True)
+    p_upload_ev.add_argument("--result-out", default="")
+    p_upload_ev.add_argument("--item-prefix", default="")
+    p_upload_ev.add_argument("--dry-run", action="store_true")
+    p_upload_ev.add_argument("-v", "--verbose", action="store_true")
+    p_upload_ev.add_argument("-q", "--quiet", action="store_true")
+    p_upload_ev.set_defaults(func=cmd_upload_evidence_bundles)
+
+    # record-archived-evidence
+    p_record_ev = subparsers.add_parser(
+        "record-archived-evidence",
+        help="Verify uploaded bundle results against local manifests and record IA URIs",
+    )
+    p_record_ev.add_argument("--input", required=True)
+    p_record_ev.add_argument("--evidence-dir", default="")
+    p_record_ev.add_argument("-v", "--verbose", action="store_true")
+    p_record_ev.add_argument("-q", "--quiet", action="store_true")
+    p_record_ev.set_defaults(func=cmd_record_archived_evidence)
+
     return parser
 
 
@@ -909,6 +999,8 @@ def main(argv=None):
         "backfill-evidence",
         "pack-evidence",
         "archive-evidence",
+        "stage-pending-evidence",
+        "record-archived-evidence",
     }
     if args.command not in write_commands:
         args.func(args)

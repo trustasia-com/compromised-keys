@@ -35,7 +35,10 @@ from compromised_keys.evidence_archive import (
     _upload_file_to_ia,
     _wait_for_ia_capacity,
     pack_evidence_bundles,
+    record_archived_bundles,
+    stage_pending_bundles_for_upload,
     upload_evidence_to_internet_archive,
+    upload_staged_bundles_to_internet_archive,
 )
 from compromised_keys.exporter import Exporter, binary_hash_contains
 from compromised_keys.main import CompromisedKeysManager
@@ -819,6 +822,214 @@ def test_ia_upload_idempotent_precheck_and_disconnect_recovery(tmp_path):
         == "https://archive.org/download/test-bucket/bundle.zip"
     )
     assert meta_calls == 2
+
+
+def test_wait_for_ia_capacity_logs_total_global_queue_fields(monkeypatch, caplog):
+    responses = iter(
+        [
+            {"over_limit": 1, "detail": {"total_tasks_queued": 11999, "total_global_limit": 11999}},
+            {"over_limit": 0},
+        ]
+    )
+    monkeypatch.setattr("compromised_keys.evidence_archive.time.sleep", lambda _s: None)
+
+    class _Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _Session:
+        def get(self, _url, **_kwargs):
+            return _Resp(next(responses))
+
+    with caplog.at_level("WARNING"):
+        _wait_for_ia_capacity(
+            _Session(),
+            "test-bucket",
+            "AK-HIDDEN",
+            max_wait_seconds=600,
+            base_delay=15,
+            max_delay=60,
+        )
+    assert "tasks_queued=11999" in caplog.text
+    assert "tasks_limit=11999" in caplog.text
+    assert "AK-HIDDEN" not in caplog.text
+
+
+def test_ia_relay_stage_upload_record_and_security_guards(monkeypatch, tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    staging_dir = evidence_dir / "staging"
+    relay_dir = tmp_path / "relay"
+    result_file = tmp_path / "archived_results.json"
+    db_path = tmp_path / "test.db"
+    dm = DataManager(str(db_path))
+
+    digests = []
+    for idx in range(2):
+        payload = (f"relay-crl-{idx}-" * 20).encode("ascii")
+        digest = hashlib.sha256(payload).hexdigest()
+        digests.append(digest)
+        crl_file = staging_dir / digest[:2] / f"{digest}.crl"
+        crl_file.parent.mkdir(parents=True, exist_ok=True)
+        crl_file.write_bytes(payload)
+        with dm._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO crl_evidence (
+                    crl_sha256, url, issuer, aki, this_update, next_update, crl_number,
+                    ca_cert_sha256, verification_status, chain_trusted, fetched_at, size_bytes,
+                    key_compromise_count, new_records_count, backfilled_records_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    digest,
+                    f"https://example.test/r{idx}.crl",
+                    "CN=RelayCA",
+                    "cc",
+                    "2026-12-20T00:00:00+00:00",
+                    "2026-12-27T00:00:00+00:00",
+                    str(idx),
+                    "dd",
+                    "verified_ccadb_ca",
+                    1,
+                    f"2026-12-20T01:0{idx}:00+00:00",
+                    len(payload),
+                    1,
+                    1,
+                    0,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO revoked_certs (
+                    serial_number, issuer, revocation_date, evidence_crl_sha256
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (f"1{idx}", "CN=RelayCA", "2026-12-20T00:00:00+00:00", digest),
+            )
+            conn.commit()
+
+    manifests = pack_evidence_bundles(
+        dm, str(evidence_dir), date_label="2026-12-20", max_bundle_bytes=150
+    )
+    assert len(manifests) == 2
+
+    # Security guard: reject staging directly into the local bundles directory (even via symlink).
+    with pytest.raises(ValueError, match="must be distinct"):
+        stage_pending_bundles_for_upload(
+            dm, str(evidence_dir), out_dir=str(evidence_dir / "bundles")
+        )
+    bundles_symlink = tmp_path / "bundles_link"
+    bundles_symlink.symlink_to(evidence_dir / "bundles")
+    with pytest.raises(ValueError, match="must be distinct"):
+        stage_pending_bundles_for_upload(dm, str(evidence_dir), out_dir=str(bundles_symlink))
+    assert (evidence_dir / "bundles" / manifests[0]["bundle"]).is_file()
+
+    staged = stage_pending_bundles_for_upload(dm, str(evidence_dir), out_dir=str(relay_dir))
+    assert staged["bundle_count"] == 2
+    assert (relay_dir / "pending_bundles.json").is_file()
+    assert (relay_dir / manifests[0]["bundle"]).is_file()
+
+    # Partial failure on second bundle must still flush first bundle into result_file!
+    upload_calls = []
+
+    def _fake_upload_fail_second(_session, item_id, file_path, **_kw):
+        upload_calls.append(file_path.name)
+        if file_path.name.startswith("evidence-2026-12-20-part02"):
+            raise RuntimeError("simulated second bundle failure")
+        return f"https://archive.org/download/{item_id}/{file_path.name}"
+
+    monkeypatch.setattr(
+        "compromised_keys.evidence_archive._upload_file_to_ia", _fake_upload_fail_second
+    )
+    with pytest.raises(RuntimeError, match="simulated second bundle failure"):
+        upload_staged_bundles_to_internet_archive(
+            str(relay_dir),
+            item_prefix="test-relay",
+            access_key="ak",
+            secret_key="sk",
+            result_path=str(result_file),
+            inter_bundle_delay=0,
+        )
+    partial = json.loads(result_file.read_text(encoding="utf-8"))
+    assert partial["uploaded_bundles"] == 1
+    assert partial["bundles"][0]["bundle"] == "evidence-2026-12-20-part01.zip"
+
+    # Full success run updates both bundles.
+    monkeypatch.setattr(
+        "compromised_keys.evidence_archive._upload_file_to_ia",
+        lambda _s, item_id, fp, **_kw: f"https://archive.org/download/{item_id}/{fp.name}",
+    )
+    uploaded = upload_staged_bundles_to_internet_archive(
+        str(relay_dir),
+        item_prefix="test-relay",
+        access_key="ak",
+        secret_key="sk",
+        result_path=str(result_file),
+        inter_bundle_delay=0,
+    )
+    assert uploaded["uploaded_bundles"] == 2
+
+    # Security guard: reject invalid URL / fragment / query / traversal / checksum mismatch.
+    for bad_url in (
+        "https://evil.example/download/evidence-2026-12-20-part01.zip",
+        "https://archive.org/download/item#/evidence-2026-12-20-part01.zip",
+        "https://archive.org/download/item?x=/evidence-2026-12-20-part01.zip",
+        "https://archive.org/download/item/other/evidence-2026-12-20-part01.zip",
+    ):
+        bad_url_file = tmp_path / "bad_url.json"
+        bad_url_file.write_text(
+            json.dumps(
+                {
+                    "dry_run": False,
+                    "bundles": [
+                        {
+                            "bundle": "evidence-2026-12-20-part01.zip",
+                            "bundle_sha256": manifests[0]["bundle_sha256"],
+                            "url": bad_url,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Invalid Internet Archive bundle URL"):
+            record_archived_bundles(dm, str(bad_url_file), str(evidence_dir))
+
+    bad_sha_file = tmp_path / "bad_sha.json"
+    bad_sha_file.write_text(
+        json.dumps(
+            {
+                "dry_run": False,
+                "bundles": [
+                    {
+                        "bundle": "evidence-2026-12-20-part01.zip",
+                        "bundle_sha256": "0" * 64,
+                        "url": "https://archive.org/download/test-relay-2026-12/evidence-2026-12-20-part01.zip",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        record_archived_bundles(dm, str(bad_sha_file), str(evidence_dir))
+
+    # Happy-path recording writes exact archive URIs from local trusted manifests.
+    rec = record_archived_bundles(dm, str(result_file), str(evidence_dir))
+    assert rec["recorded_bundles"] == 2
+    assert rec["updated_records"] == 2
+    with sqlite3.connect(db_path) as conn:
+        uris = [
+            row[0]
+            for row in conn.execute("SELECT archive_uri FROM crl_evidence ORDER BY crl_number")
+        ]
+    assert uris == [
+        f"https://archive.org/download/test-relay-2026-12/evidence-2026-12-20-part01.zip/{digests[0][:2]}/{digests[0]}.crl",
+        f"https://archive.org/download/test-relay-2026-12/evidence-2026-12-20-part02.zip/{digests[1][:2]}/{digests[1]}.crl",
+    ]
 
 
 def test_ed25519_fingerprint_binary_hash_lookup_and_cli_check(tmp_path, capsys):

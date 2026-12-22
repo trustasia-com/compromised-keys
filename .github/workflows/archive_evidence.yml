@@ -19,19 +19,17 @@ permissions:
   contents: read
 
 jobs:
-  archive:
-    name: Pack and upload verified CRL evidence
+  pack:
+    name: Pack and stage verified CRL evidence
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, compromised-keys-sync]
     environment: data-production
-    timeout-minutes: 240
+    timeout-minutes: 90
+    outputs:
+      has_pending: ${{ steps.stage.outputs.has_pending }}
     env:
       PYTHONUNBUFFERED: "1"
       EVIDENCE_ARCHIVE_MAX_BYTES: "104857600"
-      IA_UPLOAD_MAX_ATTEMPTS: "12"
-      IA_UPLOAD_BASE_DELAY_SECONDS: "30"
-      IA_UPLOAD_MAX_DELAY_SECONDS: "300"
-      IA_CAPACITY_WAIT_SECONDS: "3600"
 
     steps:
       - name: Mask local runner paths
@@ -97,7 +95,92 @@ jobs:
           cat "$REPORT_DIR/pack_evidence.json"
         timeout-minutes: 45
 
-      - name: Upload packed bundles to Internet Archive
+      - name: Stage pending unarchived bundles
+        id: stage
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/pending-evidence-bundles"
+          rm -rf "$STAGE_DIR"
+          compromised-keys stage-pending-evidence --out-dir "$STAGE_DIR" \
+            > "$REPORT_DIR/pending_evidence.json"
+          cat "$REPORT_DIR/pending_evidence.json"
+          HAS_PENDING=$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("bundle_count",0)>0 else "false")' "$REPORT_DIR/pending_evidence.json")
+          echo "has_pending=$HAS_PENDING" >> "$GITHUB_OUTPUT"
+
+      - name: Upload pending bundles artifact
+        if: steps.stage.outputs.has_pending == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pending-crl-evidence-bundles
+          path: ${{ runner.temp }}/pending-evidence-bundles
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Cleanup staged hardlink directory
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/pending-evidence-bundles"
+
+      - name: Write pack job summary
+        if: always()
+        run: |
+          {
+            echo "## Weekly CRL evidence archive — pack"
+            echo
+            if [ -f "$REPORT_DIR/pack_evidence.json" ]; then
+              echo "### Pack summary"
+              echo '```json'
+              cat "$REPORT_DIR/pack_evidence.json"
+              echo '```'
+            fi
+            if [ -f "$REPORT_DIR/pending_evidence.json" ]; then
+              echo "### Pending bundles staged for upload"
+              echo '```json'
+              cat "$REPORT_DIR/pending_evidence.json"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  upload:
+    name: Upload bundles to Internet Archive
+    needs: pack
+    if: github.ref == 'refs/heads/main' && needs.pack.outputs.has_pending == 'true'
+    runs-on: ubuntu-latest
+    environment: data-production
+    timeout-minutes: 180
+    env:
+      PYTHONUNBUFFERED: "1"
+      IA_UPLOAD_MAX_ATTEMPTS: "12"
+      IA_UPLOAD_BASE_DELAY_SECONDS: "30"
+      IA_UPLOAD_MAX_DELAY_SECONDS: "300"
+      IA_CAPACITY_WAIT_SECONDS: "3600"
+
+    steps:
+      - name: Checkout trusted source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install ".[release]"
+        timeout-minutes: 15
+
+      - name: Download pending bundles artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pending-crl-evidence-bundles
+          path: pending-bundles
+
+      - name: Upload bundles to Internet Archive
         env:
           IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
           IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
@@ -111,27 +194,140 @@ jobs:
             echo "::error::IA_ACCESS_KEY and IA_SECRET_KEY secrets are required."
             exit 1
           fi
-          compromised-keys archive-evidence "${ARGS[@]}" \
-            > "$REPORT_DIR/archive_evidence.json"
-          cat "$REPORT_DIR/archive_evidence.json"
-        timeout-minutes: 180
+          compromised-keys upload-evidence-bundles \
+            --bundles-dir pending-bundles \
+            --result-out archived_results.json \
+            "${ARGS[@]}"
+        timeout-minutes: 165
 
-      - name: Write job summary
+      - name: Upload archived results artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archived-crl-evidence-results
+          path: archived_results.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+      - name: Write upload job summary
         if: always()
         run: |
           {
-            echo "## Weekly CRL evidence archive"
+            echo "## Weekly CRL evidence archive — upload"
             echo
-            if [ -f "$REPORT_DIR/pack_evidence.json" ]; then
-              echo "### Pack summary"
-              echo '```json'
-              cat "$REPORT_DIR/pack_evidence.json"
-              echo '```'
-            fi
-            if [ -f "$REPORT_DIR/archive_evidence.json" ]; then
+            if [ -f archived_results.json ]; then
               echo "### Internet Archive upload summary"
               echo '```json'
-              cat "$REPORT_DIR/archive_evidence.json"
+              cat archived_results.json
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  record:
+    name: Record Internet Archive URIs
+    needs: [pack, upload]
+    if: always() && github.ref == 'refs/heads/main' && needs.pack.outputs.has_pending == 'true' && (needs.upload.result == 'success' || needs.upload.result == 'failure')
+    runs-on: [self-hosted, linux, compromised-keys-sync]
+    environment: data-production
+    timeout-minutes: 30
+    env:
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Mask local runner paths
+        run: |
+          for path in "$HOME" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$RUNNER_TOOL_CACHE"; do
+            if [ -n "$path" ] && [ "$path" != / ]; then
+              printf '::add-mask::%s\n' "$path"
+            fi
+          done
+
+      - name: Checkout trusted source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select runner Python 3.14
+        run: |
+          set -euo pipefail
+          PYTHON_BIN="$(command -v python3.14 || true)"
+          if [ -z "$PYTHON_BIN" ]; then
+            echo "::error::Python 3.14 is required on the self-hosted runner."
+            exit 1
+          fi
+          "$PYTHON_BIN" --version
+          echo "PYTHON_BIN=$PYTHON_BIN" >> "$GITHUB_ENV"
+
+      - name: Check runner evidence paths
+        run: |
+          set -euo pipefail
+          EVIDENCE_DIR="$RUNNER_TOOL_CACHE/compromised-keys-evidence"
+          STATE_DIR="$RUNNER_TOOL_CACHE/compromised-keys-state"
+          REPORT_DIR="$RUNNER_TOOL_CACHE/compromised-keys-reports/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          DB_PATH="$STATE_DIR/compromised_keys.db"
+          if [ ! -f "$DB_PATH" ]; then
+            echo "::error::Production SQLite database not found at $DB_PATH"
+            exit 1
+          fi
+          mkdir -p "$EVIDENCE_DIR" "$REPORT_DIR"
+          chmod 700 "$EVIDENCE_DIR" "$REPORT_DIR"
+          {
+            echo "COMPROMISED_KEYS_EVIDENCE_DIR=$EVIDENCE_DIR"
+            echo "COMPROMISED_KEYS_DB=$DB_PATH"
+            echo "REPORT_DIR=$REPORT_DIR"
+          } >> "$GITHUB_ENV"
+
+      - name: Install package
+        run: |
+          "$PYTHON_BIN" -m venv "$RUNNER_TEMP/compromised-keys-venv"
+          source "$RUNNER_TEMP/compromised-keys-venv/bin/activate"
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install ".[release]"
+          echo "$RUNNER_TEMP/compromised-keys-venv/bin" >> "$GITHUB_PATH"
+        timeout-minutes: 15
+
+      - name: Download archived results artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: ${{ needs.upload.result != 'success' }}
+        with:
+          name: archived-crl-evidence-results
+          path: ${{ runner.temp }}/archived-results
+
+      - name: Record verified archive URIs in SQLite
+        env:
+          UPLOAD_RESULT: ${{ needs.upload.result }}
+        run: |
+          set -euo pipefail
+          RESULT_FILE="$RUNNER_TEMP/archived-results/archived_results.json"
+          if [ -f "$RESULT_FILE" ]; then
+            compromised-keys record-archived-evidence --input "$RESULT_FILE" \
+              > "$REPORT_DIR/record_archived_evidence.json"
+            cat "$REPORT_DIR/record_archived_evidence.json"
+          elif [ "$UPLOAD_RESULT" = "success" ]; then
+            echo "::error::archived_results.json artifact is missing after successful upload."
+            exit 1
+          else
+            echo "No archived_results.json artifact found; skipping URI recording."
+          fi
+
+      - name: Write record job summary
+        if: always()
+        run: |
+          {
+            echo "## Weekly CRL evidence archive — record"
+            echo
+            if [ -f "$REPORT_DIR/record_archived_evidence.json" ]; then
+              echo "### Database URI recording summary"
+              echo '```json'
+              cat "$REPORT_DIR/record_archived_evidence.json"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Propagate upload failure
+        if: needs.upload.result != 'success'
+        run: |
+          echo "::error::Internet Archive upload job did not succeed (recorded any partial successes)."
+          exit 1

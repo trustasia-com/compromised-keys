@@ -6,11 +6,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -21,6 +23,10 @@ from compromised_keys.data_manager import DataManager
 logger = logging.getLogger(__name__)
 
 _BUNDLE_DATE_RE = re.compile(r"evidence-(\d{4}-\d{2})-\d{2}-part\d+\.zip$")
+_BUNDLE_NAME_RE = re.compile(r"^evidence-\d{4}-\d{2}-\d{2}-part\d+\.zip$")
+_IA_ITEM_PATH_RE = re.compile(
+    r"^/download/[A-Za-z0-9._-]+/(evidence-\d{4}-\d{2}-\d{2}-part\d+\.zip)$"
+)
 IA_USER_AGENT = (
     "trustasia-compromised-keys/1.0 (+https://github.com/trustasia-com/compromised-keys)"
 )
@@ -269,11 +275,17 @@ def _wait_for_ia_capacity(
         detail = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
         delay = min(max(base_delay, 1) * (2**attempt), max_delay) if base_delay > 0 else 0
         sleep_seconds = min(delay, remaining)
+        queued = detail.get("total_tasks_queued")
+        if queued is None:
+            queued = detail.get("tasks_queued")
+        limit = detail.get("total_global_limit")
+        if limit is None:
+            limit = detail.get("tasks_limit")
         logger.warning(
             "IA S3 queue over_limit for %s (tasks_queued=%s, tasks_limit=%s); waiting %.0fs",
             item_id,
-            detail.get("tasks_queued"),
-            detail.get("tasks_limit"),
+            queued,
+            limit,
             sleep_seconds,
         )
         time.sleep(sleep_seconds)
@@ -493,3 +505,250 @@ def upload_evidence_to_internet_archive(
             if index + 1 < len(pending_bundles) and pause_between > 0:
                 time.sleep(pause_between)
     return summary
+
+
+def stage_pending_bundles_for_upload(
+    data_manager: DataManager,
+    evidence_dir: str = "",
+    *,
+    out_dir: str,
+) -> Dict:
+    """Stage unarchived local evidence bundles & manifests into out_dir for relay upload."""
+    base_dir = Path(evidence_dir or config.EVIDENCE_DIR)
+    bundles_dir = base_dir / "bundles"
+    out_path = Path(out_dir)
+    if out_path.resolve() == bundles_dir.resolve():
+        raise ValueError(
+            "Staging output directory must be distinct from the local bundles directory"
+        )
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    with data_manager._connect() as conn:
+        pending_bundles = [
+            row[0]
+            for row in conn.execute(
+                """
+                SELECT DISTINCT archive_bundle FROM crl_evidence
+                WHERE archive_bundle IS NOT NULL AND archive_uri IS NULL
+                ORDER BY archive_bundle ASC
+                """
+            ).fetchall()
+        ]
+
+    staged: List[Dict] = []
+    for bundle_name in pending_bundles:
+        if not _BUNDLE_NAME_RE.fullmatch(bundle_name):
+            logger.warning("Skipping bundle with unexpected name: %s", bundle_name)
+            continue
+        bundle_path = bundles_dir / bundle_name
+        manifest_name = bundle_name.replace(".zip", ".manifest.json")
+        manifest_path = bundles_dir / manifest_name
+        if not bundle_path.is_file() or not manifest_path.is_file():
+            logger.warning("Skipping incomplete bundle %s (missing zip or manifest)", bundle_name)
+            continue
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        actual_sha256, _ = _sha256_and_md5(bundle_path)
+        expected_sha256 = (manifest.get("bundle_sha256") or "").lower()
+        if not expected_sha256 or actual_sha256 != expected_sha256:
+            raise ValueError(
+                f"Bundle checksum mismatch for {bundle_name}: "
+                f"actual={actual_sha256} expected={expected_sha256}"
+            )
+        for src in (bundle_path, manifest_path):
+            dst = out_path / src.name
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+        staged.append(
+            {
+                "bundle": bundle_name,
+                "bundle_sha256": actual_sha256,
+                "bundle_size_bytes": bundle_path.stat().st_size,
+                "crl_count": manifest.get("crl_count", 0),
+            }
+        )
+
+    payload = {"bundle_count": len(staged), "bundles": staged}
+    with atomic_write(out_path / "pending_bundles.json", "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True, ensure_ascii=False)
+        handle.write("\n")
+    return payload
+
+
+def upload_staged_bundles_to_internet_archive(
+    bundles_dir: str,
+    *,
+    item_prefix: str = "",
+    access_key: str = "",
+    secret_key: str = "",
+    dry_run: bool = False,
+    result_path: str = "",
+    inter_bundle_delay: Optional[int] = None,
+) -> Dict:
+    """Upload staged ZIP bundles & manifests to IA without requiring SQLite access."""
+    bundles_path = Path(bundles_dir)
+    prefix = item_prefix or config.IA_ITEM_PREFIX
+    key = access_key or os.environ.get("IA_ACCESS_KEY", "")
+    secret = secret_key or os.environ.get("IA_SECRET_KEY", "")
+    pause_between = (
+        config.IA_INTER_BUNDLE_DELAY_SECONDS if inter_bundle_delay is None else inter_bundle_delay
+    )
+
+    if not dry_run and (not key or not secret):
+        raise ValueError("IA_ACCESS_KEY and IA_SECRET_KEY are required unless --dry-run is set")
+
+    index_path = bundles_path / "pending_bundles.json"
+    if index_path.is_file():
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+        bundle_names = [entry["bundle"] for entry in index_data.get("bundles", [])]
+    elif bundles_path.is_dir():
+        bundle_names = sorted(
+            p.name
+            for p in bundles_path.iterdir()
+            if p.is_file() and _BUNDLE_NAME_RE.fullmatch(p.name)
+        )
+    else:
+        bundle_names = []
+
+    summary: Dict = {"uploaded_bundles": 0, "bundles": [], "dry_run": dry_run}
+
+    def _flush_result() -> None:
+        if not result_path:
+            return
+        with atomic_write(Path(result_path), "w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2, sort_keys=True, ensure_ascii=False)
+            handle.write("\n")
+
+    with requests.Session() as session:
+        for index, bundle_name in enumerate(bundle_names):
+            if not _BUNDLE_NAME_RE.fullmatch(bundle_name):
+                raise ValueError(f"Invalid bundle name: {bundle_name}")
+            bundle_path = bundles_path / bundle_name
+            manifest_name = bundle_name.replace(".zip", ".manifest.json")
+            manifest_path = bundles_path / manifest_name
+            if not bundle_path.is_file() or not manifest_path.is_file():
+                raise ValueError(f"Incomplete staged bundle {bundle_name}")
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            actual_sha256, _ = _sha256_and_md5(bundle_path)
+            expected_sha256 = (manifest.get("bundle_sha256") or "").lower()
+            if not expected_sha256 or actual_sha256 != expected_sha256:
+                raise ValueError(
+                    f"Staged bundle checksum mismatch for {bundle_name}: "
+                    f"actual={actual_sha256} expected={expected_sha256}"
+                )
+
+            item_id = _ia_item_id(bundle_name, prefix)
+            bundle_url = f"https://archive.org/download/{item_id}/{bundle_name}"
+            if dry_run:
+                summary["bundles"].append(
+                    {
+                        "bundle": bundle_name,
+                        "bundle_sha256": actual_sha256,
+                        "item_id": item_id,
+                        "url": bundle_url,
+                        "crl_count": manifest.get("crl_count", 0),
+                    }
+                )
+                continue
+
+            bundle_url = _upload_file_to_ia(
+                session, item_id, bundle_path, access_key=key, secret_key=secret
+            )
+            _upload_file_to_ia(session, item_id, manifest_path, access_key=key, secret_key=secret)
+            summary["uploaded_bundles"] += 1
+            summary["bundles"].append(
+                {
+                    "bundle": bundle_name,
+                    "bundle_sha256": actual_sha256,
+                    "item_id": item_id,
+                    "url": bundle_url,
+                    "crl_count": len(manifest.get("entries", [])),
+                }
+            )
+            _flush_result()
+            logger.info(
+                "Uploaded %s to %s (%d CRLs)",
+                bundle_name,
+                item_id,
+                len(manifest.get("entries", [])),
+            )
+            if index + 1 < len(bundle_names) and pause_between > 0:
+                time.sleep(pause_between)
+
+    _flush_result()
+    return summary
+
+
+def record_archived_bundles(
+    data_manager: DataManager,
+    result_path: str,
+    evidence_dir: str = "",
+) -> Dict:
+    """Verify relay upload results against local trusted manifests and update SQLite URIs."""
+    payload = json.loads(Path(result_path).read_text(encoding="utf-8"))
+    if payload.get("dry_run"):
+        return {"recorded_bundles": 0, "updated_records": 0, "bundles": [], "dry_run": True}
+
+    base_dir = Path(evidence_dir or config.EVIDENCE_DIR)
+    bundles_dir = base_dir / "bundles"
+    recorded: List[Dict] = []
+    total_updated = 0
+
+    for entry in payload.get("bundles", []):
+        bundle_name = entry.get("bundle", "")
+        bundle_url = entry.get("url", "")
+        reported_sha = (entry.get("bundle_sha256") or "").lower()
+        if not _BUNDLE_NAME_RE.fullmatch(bundle_name):
+            raise ValueError(f"Invalid archived bundle name: {bundle_name}")
+        parsed_url = urlsplit(bundle_url)
+        path_match = _IA_ITEM_PATH_RE.fullmatch(parsed_url.path)
+        if (
+            parsed_url.scheme != "https"
+            or parsed_url.netloc != "archive.org"
+            or parsed_url.query
+            or parsed_url.fragment
+            or ".." in parsed_url.path
+            or any(ch.isspace() for ch in bundle_url)
+            or path_match is None
+            or path_match.group(1) != bundle_name
+        ):
+            raise ValueError(f"Invalid Internet Archive bundle URL for {bundle_name}: {bundle_url}")
+
+        manifest_name = bundle_name.replace(".zip", ".manifest.json")
+        manifest_path = bundles_dir / manifest_name
+        if not manifest_path.is_file():
+            raise ValueError(f"Local trusted manifest missing for {bundle_name}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        local_sha = (manifest.get("bundle_sha256") or "").lower()
+        if not local_sha or local_sha != reported_sha:
+            raise ValueError(
+                f"Archived bundle checksum mismatch for {bundle_name}: "
+                f"local={local_sha} reported={reported_sha}"
+            )
+
+        uri_updates = [
+            (item["crl_sha256"], f"{bundle_url}/{item['member_path']}")
+            for item in manifest.get("entries", [])
+        ]
+        updated = data_manager.mark_evidence_archived(uri_updates)
+        total_updated += updated
+        recorded.append(
+            {
+                "bundle": bundle_name,
+                "url": bundle_url,
+                "crl_count": len(uri_updates),
+                "updated_records": updated,
+            }
+        )
+        logger.info("Recorded archive URIs for %s (%d updated)", bundle_name, updated)
+
+    return {
+        "recorded_bundles": len(recorded),
+        "updated_records": total_updated,
+        "bundles": recorded,
+        "dry_run": False,
+    }

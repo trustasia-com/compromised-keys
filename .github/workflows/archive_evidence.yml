@@ -24,9 +24,14 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, compromised-keys-sync]
     environment: data-production
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
       PYTHONUNBUFFERED: "1"
+      EVIDENCE_ARCHIVE_MAX_BYTES: "104857600"
+      IA_UPLOAD_MAX_ATTEMPTS: "12"
+      IA_UPLOAD_BASE_DELAY_SECONDS: "30"
+      IA_UPLOAD_MAX_DELAY_SECONDS: "300"
+      IA_CAPACITY_WAIT_SECONDS: "3600"
 
     steps:
       - name: Mask local runner paths
@@ -109,7 +114,7 @@ jobs:
           compromised-keys archive-evidence "${ARGS[@]}" \
             > "$REPORT_DIR/archive_evidence.json"
           cat "$REPORT_DIR/archive_evidence.json"
-        timeout-minutes: 120
+        timeout-minutes: 180
 
       - name: Write job summary
         if: always()

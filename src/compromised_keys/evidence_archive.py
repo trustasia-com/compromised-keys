@@ -21,6 +21,9 @@ from compromised_keys.data_manager import DataManager
 logger = logging.getLogger(__name__)
 
 _BUNDLE_DATE_RE = re.compile(r"evidence-(\d{4}-\d{2})-\d{2}-part\d+\.zip$")
+IA_USER_AGENT = (
+    "trustasia-compromised-keys/1.0 (+https://github.com/trustasia-com/compromised-keys)"
+)
 
 
 def _sha256_and_md5(path: Path) -> tuple[str, str]:
@@ -186,6 +189,118 @@ def _ia_item_id(bundle_name: str, item_prefix: str) -> str:
     return f"{item_prefix}-{ym}"
 
 
+def _sanitize_error_message(message: str, access_key: str, secret_key: str) -> str:
+    sanitized = message
+    if access_key:
+        sanitized = sanitized.replace(access_key, "***")
+    if secret_key:
+        sanitized = sanitized.replace(secret_key, "***")
+    return sanitized
+
+
+def _ia_file_already_uploaded(
+    session: requests.Session,
+    item_id: str,
+    filename: str,
+    expected_md5_hex: str,
+) -> bool:
+    """Return True if IA metadata already lists filename with the exact MD5 digest."""
+    if not hasattr(session, "get"):
+        return False
+    url = f"https://archive.org/metadata/{item_id}/files"
+    try:
+        resp = session.get(url, headers={"User-Agent": IA_USER_AGENT}, timeout=(15, 60))
+        if resp.status_code != 200:
+            return False
+        payload = resp.json()
+        entries = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            return False
+        target_md5 = expected_md5_hex.lower()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("name") == filename and (entry.get("md5") or "").lower() == target_md5:
+                return True
+        return False
+    except (requests.RequestException, ValueError, TypeError):
+        return False
+
+
+def _wait_for_ia_capacity(
+    session: requests.Session,
+    item_id: str,
+    access_key: str,
+    *,
+    max_wait_seconds: int,
+    base_delay: int,
+    max_delay: int,
+) -> None:
+    """Poll IA S3 check_limit=1 until the queue reports capacity or deadline expires."""
+    if not hasattr(session, "get") or max_wait_seconds <= 0:
+        return
+    deadline = time.monotonic() + max_wait_seconds
+    attempt = 0
+    while True:
+        try:
+            resp = session.get(
+                "https://s3.us.archive.org/",
+                params={"check_limit": "1", "accesskey": access_key, "bucket": item_id},
+                headers={"User-Agent": IA_USER_AGENT},
+                timeout=(15, 30),
+            )
+            payload = resp.json()
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            logger.warning(
+                "IA check_limit probe for %s skipped (%s); proceeding with upload attempt",
+                item_id,
+                type(exc).__name__,
+            )
+            return
+
+        if not isinstance(payload, dict) or not payload.get("over_limit"):
+            return
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"IA S3 queue remained over_limit for {item_id} after {max_wait_seconds}s"
+            )
+        detail = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
+        delay = min(max(base_delay, 1) * (2**attempt), max_delay) if base_delay > 0 else 0
+        sleep_seconds = min(delay, remaining)
+        logger.warning(
+            "IA S3 queue over_limit for %s (tasks_queued=%s, tasks_limit=%s); waiting %.0fs",
+            item_id,
+            detail.get("tasks_queued"),
+            detail.get("tasks_limit"),
+            sleep_seconds,
+        )
+        time.sleep(sleep_seconds)
+        attempt += 1
+
+
+def _retry_delay(
+    attempt: int,
+    base_delay: int,
+    max_delay: int,
+    response: Optional[requests.Response] = None,
+) -> int:
+    delay = min(base_delay * (2**attempt), max_delay)
+    if response is not None:
+        headers = getattr(response, "headers", None)
+        raw_retry_after = headers.get("Retry-After") if headers else None
+        if raw_retry_after is not None:
+            try:
+                parsed = int(float(raw_retry_after))
+                delay = min(max(delay, parsed), max_delay)
+            except (TypeError, ValueError):
+                pass
+        if response.status_code in (429, 503) and base_delay > 0 and max_delay >= 60:
+            delay = min(max(delay, 60), max_delay)
+    return delay
+
+
 def _upload_file_to_ia(
     session: requests.Session,
     item_id: str,
@@ -193,15 +308,37 @@ def _upload_file_to_ia(
     *,
     access_key: str,
     secret_key: str,
-    max_attempts: int = 5,
-    base_delay: int = 15,
+    max_attempts: Optional[int] = None,
+    base_delay: Optional[int] = None,
+    max_delay: Optional[int] = None,
+    capacity_wait_seconds: Optional[int] = None,
 ) -> str:
     """Upload one file to Internet Archive S3 API with derive disabled and MD5 check."""
+    attempts = config.IA_UPLOAD_MAX_ATTEMPTS if max_attempts is None else max_attempts
+    initial_delay = config.IA_UPLOAD_BASE_DELAY_SECONDS if base_delay is None else base_delay
+    cap_delay = config.IA_UPLOAD_MAX_DELAY_SECONDS if max_delay is None else max_delay
+    wait_budget = (
+        config.IA_CAPACITY_WAIT_SECONDS if capacity_wait_seconds is None else capacity_wait_seconds
+    )
+
     _sha256, content_md5 = _sha256_and_md5(file_path)
+    md5_hex = base64.b64decode(content_md5).hex()
+    file_size = file_path.stat().st_size
+    download_url = f"https://archive.org/download/{item_id}/{file_path.name}"
+
+    if _ia_file_already_uploaded(session, item_id, file_path.name, md5_hex):
+        logger.info(
+            "Skipping %s: already present on IA item %s with matching MD5", file_path.name, item_id
+        )
+        return download_url
+
     url = f"https://s3.us.archive.org/{item_id}/{file_path.name}"
     headers = {
+        "User-Agent": IA_USER_AGENT,
         "Authorization": f"LOW {access_key}:{secret_key}",
         "Content-MD5": content_md5,
+        "Connection": "close",
+        "x-archive-size-hint": str(file_size),
         "x-archive-auto-make-bucket": "1",
         "x-archive-queue-derive": "0",
         "x-archive-meta-mediatype": "data",
@@ -215,27 +352,49 @@ def _upload_file_to_ia(
     }
 
     last_error: Optional[Exception] = None
-    for attempt in range(max_attempts):
+    for attempt in range(attempts):
+        _wait_for_ia_capacity(
+            session,
+            item_id,
+            access_key,
+            max_wait_seconds=wait_budget,
+            base_delay=initial_delay,
+            max_delay=cap_delay,
+        )
+        retry_response: Optional[requests.Response] = None
         try:
             with file_path.open("rb") as payload:
-                resp = session.put(url, data=payload, headers=headers, timeout=1800)
+                resp = session.put(url, data=payload, headers=headers, timeout=(30, 1800))
             if resp.status_code in (200, 201):
-                return f"https://archive.org/download/{item_id}/{file_path.name}"
+                return download_url
             if resp.status_code in (429, 500, 502, 503, 504):
+                retry_response = resp
                 last_error = RuntimeError(
-                    f"IA temporary HTTP {resp.status_code}: {resp.text[:200]}"
+                    f"IA temporary HTTP {resp.status_code}: "
+                    f"{_sanitize_error_message(resp.text[:200], access_key, secret_key)}"
                 )
             else:
-                raise RuntimeError(f"IA upload rejected HTTP {resp.status_code}: {resp.text[:200]}")
+                raise RuntimeError(
+                    f"IA upload rejected HTTP {resp.status_code}: "
+                    f"{_sanitize_error_message(resp.text[:200], access_key, secret_key)}"
+                )
         except requests.RequestException as exc:
-            last_error = exc
-        if attempt + 1 < max_attempts:
-            delay = min(base_delay * (2**attempt), 300)
+            if _ia_file_already_uploaded(session, item_id, file_path.name, md5_hex):
+                logger.info(
+                    "Confirmed %s on IA item %s with matching MD5 after %s",
+                    file_path.name,
+                    item_id,
+                    type(exc).__name__,
+                )
+                return download_url
+            last_error = RuntimeError(_sanitize_error_message(str(exc), access_key, secret_key))
+        if attempt + 1 < attempts:
+            delay = _retry_delay(attempt, initial_delay, cap_delay, response=retry_response)
             logger.warning(
                 "IA upload of %s attempt %d/%d failed (%s); retrying in %ds",
                 file_path.name,
                 attempt + 1,
-                max_attempts,
+                attempts,
                 last_error,
                 delay,
             )
@@ -251,6 +410,7 @@ def upload_evidence_to_internet_archive(
     access_key: str = "",
     secret_key: str = "",
     dry_run: bool = False,
+    inter_bundle_delay: Optional[int] = None,
 ) -> Dict:
     """Sequentially upload packed evidence ZIP bundles & manifests to Internet Archive.
 
@@ -261,6 +421,9 @@ def upload_evidence_to_internet_archive(
     prefix = item_prefix or config.IA_ITEM_PREFIX
     key = access_key or os.environ.get("IA_ACCESS_KEY", "")
     secret = secret_key or os.environ.get("IA_SECRET_KEY", "")
+    pause_between = (
+        config.IA_INTER_BUNDLE_DELAY_SECONDS if inter_bundle_delay is None else inter_bundle_delay
+    )
 
     if not dry_run and (not key or not secret):
         raise ValueError("IA_ACCESS_KEY and IA_SECRET_KEY are required unless --dry-run is set")
@@ -283,7 +446,7 @@ def upload_evidence_to_internet_archive(
 
     summary = {"uploaded_bundles": 0, "updated_records": 0, "bundles": [], "dry_run": dry_run}
     with requests.Session() as session:
-        for bundle_name in pending_bundles:
+        for index, bundle_name in enumerate(pending_bundles):
             bundle_path = bundles_dir / bundle_name
             manifest_name = bundle_name.replace(".zip", ".manifest.json")
             manifest_path = bundles_dir / manifest_name
@@ -327,4 +490,6 @@ def upload_evidence_to_internet_archive(
                 }
             )
             logger.info("Archived %s to %s (%d CRLs)", bundle_name, item_id, len(uri_updates))
+            if index + 1 < len(pending_bundles) and pause_between > 0:
+                time.sleep(pause_between)
     return summary

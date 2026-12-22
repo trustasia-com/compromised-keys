@@ -31,6 +31,9 @@ from compromised_keys.crypto_utils import (
 from compromised_keys.data_manager import SCHEMA_VERSION, DataManager
 from compromised_keys.downloader import Downloader
 from compromised_keys.evidence_archive import (
+    IA_USER_AGENT,
+    _upload_file_to_ia,
+    _wait_for_ia_capacity,
     pack_evidence_bundles,
     upload_evidence_to_internet_archive,
 )
@@ -541,6 +544,281 @@ async def test_live_crl_backfills_legacy_record_and_archives_evidence(tmp_path, 
         f"https://archive.org/download/test-evidence-2026-12/"
         f"evidence-2026-12-02-part01.zip/{crl_sha[:2]}/{crl_sha}.crl"
     )
+
+
+def test_ia_upload_headers_and_multipart_cap(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    staging_dir = evidence_dir / "staging"
+    db_path = tmp_path / "test.db"
+    dm = DataManager(str(db_path))
+
+    # Stage 3 tiny CRLs to verify volume-capped multi-part splitting.
+    digests = []
+    for idx in range(3):
+        payload = (f"crl-{idx}-" * 20).encode("ascii")
+        digest = hashlib.sha256(payload).hexdigest()
+        digests.append(digest)
+        crl_file = staging_dir / digest[:2] / f"{digest}.crl"
+        crl_file.parent.mkdir(parents=True, exist_ok=True)
+        crl_file.write_bytes(payload)
+        with dm._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO crl_evidence (
+                    crl_sha256, url, issuer, aki, this_update, next_update, crl_number,
+                    ca_cert_sha256, verification_status, chain_trusted, fetched_at, size_bytes,
+                    key_compromise_count, new_records_count, backfilled_records_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    digest,
+                    f"https://example.test/{idx}.crl",
+                    "CN=Test",
+                    "aa",
+                    "2026-12-20T00:00:00+00:00",
+                    "2026-12-27T00:00:00+00:00",
+                    str(idx),
+                    "bb",
+                    "verified_ccadb_ca",
+                    1,
+                    f"2026-12-20T00:0{idx}:00+00:00",
+                    len(payload),
+                    1,
+                    1,
+                    0,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO revoked_certs (
+                    serial_number, issuer, revocation_date, evidence_crl_sha256
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    f"0{idx}",
+                    "CN=Test",
+                    "2026-12-20T00:00:00+00:00",
+                    digest,
+                ),
+            )
+            conn.commit()
+
+    manifests = pack_evidence_bundles(
+        dm,
+        str(evidence_dir),
+        date_label="2026-12-20",
+        max_bundle_bytes=150,
+    )
+    assert len(manifests) == 3
+    assert [m["bundle"] for m in manifests] == [
+        "evidence-2026-12-20-part01.zip",
+        "evidence-2026-12-20-part02.zip",
+        "evidence-2026-12-20-part03.zip",
+    ]
+
+    bundle_path = evidence_dir / "bundles" / manifests[0]["bundle"]
+    captured = []
+
+    class _Resp:
+        def __init__(self, status_code, payload=None, text="ok", headers=None):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = headers or {}
+
+        def json(self):
+            return self._payload
+
+    class _Session:
+        def get(self, url, **_kwargs):
+            if "check_limit" in (_kwargs.get("params") or {}):
+                return _Resp(200, {"over_limit": 0})
+            return _Resp(200, {"result": []})
+
+        def put(self, url, data, headers, timeout):
+            captured.append((url, headers, timeout))
+            return _Resp(200)
+
+    url = _upload_file_to_ia(
+        _Session(),
+        "test-bucket-2026-12",
+        bundle_path,
+        access_key="ak-secret",
+        secret_key="sk-secret",
+    )
+    assert url == "https://archive.org/download/test-bucket-2026-12/evidence-2026-12-20-part01.zip"
+    assert len(captured) == 1
+    _put_url, headers, timeout = captured[0]
+    assert headers["User-Agent"] == IA_USER_AGENT
+    assert headers["Connection"] == "close"
+    assert headers["x-archive-size-hint"] == str(bundle_path.stat().st_size)
+    assert headers["x-archive-queue-derive"] == "0"
+    assert headers["Content-MD5"]
+    assert timeout == (30, 1800)
+
+
+def test_wait_for_ia_capacity_polls_and_redacts_access_key(monkeypatch, caplog):
+    responses = iter(
+        [
+            {"over_limit": 1, "detail": {"tasks_queued": 120, "tasks_limit": 100}},
+            {"over_limit": 0},
+        ]
+    )
+    sleeps = []
+    monkeypatch.setattr("compromised_keys.evidence_archive.time.sleep", sleeps.append)
+
+    class _Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _Session:
+        def get(self, _url, **_kwargs):
+            return _Resp(next(responses))
+
+    with caplog.at_level("WARNING"):
+        _wait_for_ia_capacity(
+            _Session(),
+            "test-bucket",
+            "SUPER-SECRET-ACCESS-KEY",
+            max_wait_seconds=600,
+            base_delay=30,
+            max_delay=120,
+        )
+    assert sleeps == [30]
+    assert "over_limit" in caplog.text
+    assert "SUPER-SECRET-ACCESS-KEY" not in caplog.text
+
+
+def test_ia_upload_honors_retry_after_on_503_slowdown(monkeypatch, tmp_path):
+    target = tmp_path / "bundle.zip"
+    target.write_bytes(b"zip-content")
+    sleeps = []
+    monkeypatch.setattr("compromised_keys.evidence_archive.time.sleep", sleeps.append)
+
+    class _Resp:
+        def __init__(self, status_code, payload=None, text="", headers=None):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = headers or {}
+
+        def json(self):
+            return self._payload
+
+    puts = iter(
+        [
+            _Resp(
+                503,
+                text="<Error><Code>SlowDown</Code></Error>",
+                headers={"Retry-After": "95"},
+            ),
+            _Resp(200, text="ok"),
+        ]
+    )
+
+    class _Session:
+        def get(self, _url, **_kwargs):
+            if "check_limit" in (_kwargs.get("params") or {}):
+                return _Resp(200, {"over_limit": 0})
+            return _Resp(200, {"result": []})
+
+        def put(self, _url, **_kwargs):
+            return next(puts)
+
+    result = _upload_file_to_ia(
+        _Session(),
+        "test-bucket",
+        target,
+        access_key="ak",
+        secret_key="sk",
+        max_attempts=3,
+        base_delay=30,
+        max_delay=300,
+        capacity_wait_seconds=60,
+    )
+    assert result == "https://archive.org/download/test-bucket/bundle.zip"
+    assert sleeps == [95]
+
+
+def test_ia_upload_idempotent_precheck_and_disconnect_recovery(tmp_path):
+    import requests as _requests
+
+    target = tmp_path / "bundle.zip"
+    data = b"verified-zip-data"
+    target.write_bytes(data)
+    md5_hex = hashlib.md5(data).hexdigest()
+
+    # 1. Pre-upload metadata check finds exact name + md5 -> skips PUT entirely.
+    class _AlreadyPresentSession:
+        def get(self, url, **_kwargs):
+            assert "/metadata/test-bucket/files" in url
+
+            class _Resp:
+                status_code = 200
+
+                def json(self):
+                    return {"result": [{"name": "bundle.zip", "md5": md5_hex}]}
+
+            return _Resp()
+
+        def put(self, *_a, **_kw):
+            raise AssertionError("PUT must be skipped when matching MD5 already exists")
+
+    assert (
+        _upload_file_to_ia(
+            _AlreadyPresentSession(),
+            "test-bucket",
+            target,
+            access_key="ak",
+            secret_key="sk",
+        )
+        == "https://archive.org/download/test-bucket/bundle.zip"
+    )
+
+    # 2. Mid-stream RemoteDisconnected after IA accepted payload -> metadata confirms without retry.
+    meta_calls = 0
+
+    class _DisconnectThenConfirmSession:
+        def get(self, url, **_kwargs):
+            nonlocal meta_calls
+            if "check_limit" in (_kwargs.get("params") or {}):
+
+                class _CapResp:
+                    status_code = 200
+
+                    def json(self):
+                        return {"over_limit": 0}
+
+                return _CapResp()
+            meta_calls += 1
+            result = [{"name": "bundle.zip", "md5": md5_hex}] if meta_calls >= 2 else []
+
+            class _MetaResp:
+                status_code = 200
+
+                def json(self):
+                    return {"result": result}
+
+            return _MetaResp()
+
+        def put(self, *_a, **_kw):
+            raise _requests.ConnectionError("RemoteDisconnected")
+
+    assert (
+        _upload_file_to_ia(
+            _DisconnectThenConfirmSession(),
+            "test-bucket",
+            target,
+            access_key="ak",
+            secret_key="sk",
+            max_attempts=1,
+        )
+        == "https://archive.org/download/test-bucket/bundle.zip"
+    )
+    assert meta_calls == 2
 
 
 def test_ed25519_fingerprint_binary_hash_lookup_and_cli_check(tmp_path, capsys):

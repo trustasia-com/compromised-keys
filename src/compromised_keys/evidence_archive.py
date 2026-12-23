@@ -99,11 +99,6 @@ def pack_evidence_bundles(
             data_manager, str(base_dir), max_bundle_bytes=max_bytes
         )
 
-    # Find next available part index for this date_label to keep bundles immutable.
-    part_num = 1
-    while (bundles_dir / f"evidence-{label}-part{part_num:02d}.zip").exists():
-        part_num += 1
-
     # Partition into volume-capped chunks based on uncompressed size estimate.
     chunks: List[List[tuple[Dict, Path]]] = []
     current_chunk: List[tuple[Dict, Path]] = []
@@ -119,8 +114,13 @@ def pack_evidence_bundles(
     if current_chunk:
         chunks.append(current_chunk)
 
+    part_num = 1
     created_manifests: List[Dict] = []
     for chunk in chunks:
+        # Check for an unused part index before every chunk so numbering gaps
+        # left by repacked bundles never cause overwrites.
+        while (bundles_dir / f"evidence-{label}-part{part_num:02d}.zip").exists():
+            part_num += 1
         bundle_name = f"evidence-{label}-part{part_num:02d}.zip"
         manifest_name = f"evidence-{label}-part{part_num:02d}.manifest.json"
         bundle_path = bundles_dir / bundle_name

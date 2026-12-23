@@ -1126,14 +1126,129 @@ def test_repack_oversized_pending_bundles_lossless_and_safe(tmp_path):
     # Re-running repack is a no-op because each part now fits within max_bundle_bytes.
     assert repack_oversized_pending_bundles(dm, str(evidence_dir), max_bundle_bytes=250) == []
 
-    # Already-archived multi-CRL bundle (archive_uri IS NOT NULL) must never be repacked.
+    # Same-date pack after repack gap (part01 deleted, part02..04 exist) must NOT overwrite part02.
+    extra_digests = []
+    for idx in range(2):
+        payload = (f"extra-crl-{idx}-" * 20).encode("ascii")
+        digest = hashlib.sha256(payload).hexdigest()
+        extra_digests.append(digest)
+        p = staging_dir / digest[:2] / f"{digest}.crl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+        with dm._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO crl_evidence (
+                    crl_sha256, url, issuer, aki, this_update, next_update, crl_number,
+                    ca_cert_sha256, verification_status, chain_trusted, fetched_at, size_bytes,
+                    key_compromise_count, new_records_count, backfilled_records_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    digest,
+                    f"https://example.test/e{idx}.crl",
+                    "CN=ExtraCA",
+                    "aa",
+                    "2026-12-20T00:00:00+00:00",
+                    "2026-12-27T00:00:00+00:00",
+                    f"1{idx}",
+                    "bb",
+                    "verified_ccadb_ca",
+                    1,
+                    f"2026-12-20T02:0{idx}:00+00:00",
+                    len(payload),
+                    1,
+                    1,
+                    0,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO revoked_certs (
+                    serial_number, issuer, revocation_date, evidence_crl_sha256
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (f"3{idx}", "CN=ExtraCA", "2026-12-20T00:00:00+00:00", digest),
+            )
+            conn.commit()
+    new_parts = pack_evidence_bundles(
+        dm, str(evidence_dir), date_label="2026-12-20", max_bundle_bytes=250, remove_staged=True
+    )
+    assert [m["bundle"] for m in new_parts] == [
+        "evidence-2026-12-20-part01.zip",
+        "evidence-2026-12-20-part05.zip",
+    ]
+    assert (evidence_dir / "bundles" / "evidence-2026-12-20-part02.zip").is_file()
+
+    # Already-archived oversized multi-entry bundle (archive_uri IS NOT NULL) must never be repacked.
+    arch_digests = []
+    for idx in range(2):
+        payload = (f"arch-crl-{idx}-" * 20).encode("ascii")
+        digest = hashlib.sha256(payload).hexdigest()
+        arch_digests.append(digest)
+        p = staging_dir / digest[:2] / f"{digest}.crl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+        with dm._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO crl_evidence (
+                    crl_sha256, url, issuer, aki, this_update, next_update, crl_number,
+                    ca_cert_sha256, verification_status, chain_trusted, fetched_at, size_bytes,
+                    key_compromise_count, new_records_count, backfilled_records_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    digest,
+                    f"https://example.test/a{idx}.crl",
+                    "CN=ArchCA",
+                    "aa",
+                    "2026-12-19T00:00:00+00:00",
+                    "2026-12-26T00:00:00+00:00",
+                    f"2{idx}",
+                    "bb",
+                    "verified_ccadb_ca",
+                    1,
+                    f"2026-12-19T00:0{idx}:00+00:00",
+                    len(payload),
+                    1,
+                    1,
+                    0,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO revoked_certs (
+                    serial_number, issuer, revocation_date, evidence_crl_sha256
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (f"4{idx}", "CN=ArchCA", "2026-12-19T00:00:00+00:00", digest),
+            )
+            conn.commit()
+    arch_bundle = pack_evidence_bundles(
+        dm,
+        str(evidence_dir),
+        date_label="2026-12-19",
+        max_bundle_bytes=10 * 1024 * 1024,
+        remove_staged=True,
+    )
+    assert len(arch_bundle) == 1
+    assert arch_bundle[0]["crl_count"] == 2
+    arch_zip = evidence_dir / "bundles" / arch_bundle[0]["bundle"]
     with dm._connect() as conn:
         conn.execute(
-            "UPDATE crl_evidence SET archive_bundle = 'evidence-2026-12-20-part02.zip', "
-            "archive_uri = 'https://archive.org/download/x/evidence-2026-12-20-part02.zip/m.crl'"
+            "UPDATE crl_evidence SET archive_uri = ? WHERE crl_sha256 = ?",
+            (f"https://archive.org/download/x/{arch_bundle[0]['bundle']}/m.crl", arch_digests[0]),
         )
         conn.commit()
     assert repack_oversized_pending_bundles(dm, str(evidence_dir), max_bundle_bytes=10) == []
+    assert arch_zip.is_file()
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT archive_bundle FROM crl_evidence WHERE crl_sha256 IN (?, ?)",
+            (arch_digests[0], arch_digests[1]),
+        ).fetchall()
+    assert [r[0] for r in rows] == [arch_bundle[0]["bundle"], arch_bundle[0]["bundle"]]
 
 
 def test_ia_upload_retries_transient_badcontent_and_rejects_other_400(monkeypatch, tmp_path):

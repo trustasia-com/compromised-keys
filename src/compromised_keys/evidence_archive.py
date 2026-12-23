@@ -72,7 +72,9 @@ def pack_evidence_bundles(
     rows = data_manager.get_unpacked_crl_evidence()
     if not rows:
         logger.info("No unpacked CRL evidence records pending.")
-        return []
+        return repack_oversized_pending_bundles(
+            data_manager, str(base_dir), max_bundle_bytes=max_bytes
+        )
 
     # Filter to rows whose staged CRL file exists and matches its SHA-256.
     valid_items: List[tuple[Dict, Path]] = []
@@ -93,12 +95,9 @@ def pack_evidence_bundles(
         valid_items.append((row, staged_path))
 
     if not valid_items:
-        return []
-
-    # Find next available part index for this date_label to keep bundles immutable.
-    part_num = 1
-    while (bundles_dir / f"evidence-{label}-part{part_num:02d}.zip").exists():
-        part_num += 1
+        return repack_oversized_pending_bundles(
+            data_manager, str(base_dir), max_bundle_bytes=max_bytes
+        )
 
     # Partition into volume-capped chunks based on uncompressed size estimate.
     chunks: List[List[tuple[Dict, Path]]] = []
@@ -115,8 +114,13 @@ def pack_evidence_bundles(
     if current_chunk:
         chunks.append(current_chunk)
 
+    part_num = 1
     created_manifests: List[Dict] = []
     for chunk in chunks:
+        # Check for an unused part index before every chunk so numbering gaps
+        # left by repacked bundles never cause overwrites.
+        while (bundles_dir / f"evidence-{label}-part{part_num:02d}.zip").exists():
+            part_num += 1
         bundle_name = f"evidence-{label}-part{part_num:02d}.zip"
         manifest_name = f"evidence-{label}-part{part_num:02d}.manifest.json"
         bundle_path = bundles_dir / bundle_name
@@ -154,6 +158,12 @@ def pack_evidence_bundles(
                             "backfilled_records_count": row["backfilled_records_count"],
                         }
                     )
+            with zipfile.ZipFile(temp_zip, mode="r") as check_zf:
+                bad_member = check_zf.testzip()
+                if bad_member is not None:
+                    raise RuntimeError(
+                        f"ZIP integrity check failed for {bundle_name}: {bad_member}"
+                    )
             os.replace(temp_zip, bundle_path)
         finally:
             if temp_zip.exists():
@@ -185,6 +195,167 @@ def pack_evidence_bundles(
         )
         created_manifests.append(manifest)
         part_num += 1
+
+    repacked = repack_oversized_pending_bundles(
+        data_manager, str(base_dir), max_bundle_bytes=max_bytes
+    )
+    created_manifests.extend(repacked)
+    return created_manifests
+
+
+def repack_oversized_pending_bundles(
+    data_manager: DataManager,
+    evidence_dir: str = "",
+    *,
+    max_bundle_bytes: int = 0,
+) -> List[Dict]:
+    """Losslessly split unarchived oversized multi-CRL bundles into smaller volumes."""
+    base_dir = Path(evidence_dir or config.EVIDENCE_DIR)
+    bundles_dir = base_dir / "bundles"
+    if not bundles_dir.is_dir():
+        return []
+    max_bytes = max_bundle_bytes or config.EVIDENCE_ARCHIVE_MAX_BYTES
+
+    with data_manager._connect() as conn:
+        candidates = [
+            row[0]
+            for row in conn.execute(
+                """
+                SELECT archive_bundle
+                FROM crl_evidence
+                WHERE archive_bundle IS NOT NULL
+                GROUP BY archive_bundle
+                HAVING SUM(CASE WHEN archive_uri IS NOT NULL THEN 1 ELSE 0 END) = 0
+                ORDER BY archive_bundle ASC
+                """
+            ).fetchall()
+        ]
+
+    created_manifests: List[Dict] = []
+    for bundle_name in candidates:
+        if not _BUNDLE_NAME_RE.fullmatch(bundle_name):
+            continue
+        bundle_path = bundles_dir / bundle_name
+        manifest_name = bundle_name.replace(".zip", ".manifest.json")
+        manifest_path = bundles_dir / manifest_name
+        if not bundle_path.is_file() or not manifest_path.is_file():
+            continue
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entries = manifest.get("entries", [])
+        if len(entries) <= 1:
+            continue
+        total_uncompressed = sum(int(entry.get("size_bytes") or 0) for entry in entries)
+        if total_uncompressed <= max_bytes:
+            continue
+
+        chunks: List[List[Dict]] = []
+        current_chunk: List[Dict] = []
+        current_bytes = 0
+        for entry in entries:
+            entry_size = int(entry.get("size_bytes") or 0)
+            if current_chunk and current_bytes + entry_size > max_bytes:
+                chunks.append(current_chunk)
+                current_chunk = []
+                current_bytes = 0
+            current_chunk.append(entry)
+            current_bytes += entry_size
+        if current_chunk:
+            chunks.append(current_chunk)
+        if len(chunks) <= 1:
+            continue
+
+        date_match = re.match(r"^evidence-(\d{4}-\d{2}-\d{2})-part\d+\.zip$", bundle_name)
+        if not date_match:
+            continue
+        label = date_match.group(1)
+
+        part_num = 1
+        new_files_to_cleanup: List[Path] = []
+        new_manifests: List[Dict] = []
+        db_updates: List[tuple[str, str]] = []
+        try:
+            with zipfile.ZipFile(bundle_path, mode="r") as src_zf:
+                for chunk in chunks:
+                    while (bundles_dir / f"evidence-{label}-part{part_num:02d}.zip").exists():
+                        part_num += 1
+                    new_bundle_name = f"evidence-{label}-part{part_num:02d}.zip"
+                    new_manifest_name = f"evidence-{label}-part{part_num:02d}.manifest.json"
+                    new_bundle_path = bundles_dir / new_bundle_name
+                    new_manifest_path = bundles_dir / new_manifest_name
+                    temp_zip = bundles_dir / f".{new_bundle_name}.tmp"
+                    try:
+                        with zipfile.ZipFile(
+                            temp_zip,
+                            mode="w",
+                            compression=zipfile.ZIP_DEFLATED,
+                            compresslevel=6,
+                        ) as dst_zf:
+                            for entry in chunk:
+                                digest = entry["crl_sha256"].lower()
+                                member_path = entry["member_path"]
+                                member_bytes = src_zf.read(member_path)
+                                actual_sha = hashlib.sha256(member_bytes).hexdigest()
+                                if actual_sha != digest:
+                                    raise ValueError(
+                                        f"CRL member checksum mismatch while repacking {bundle_name}: "
+                                        f"{member_path} actual={actual_sha} expected={digest}"
+                                    )
+                                dst_zf.writestr(member_path, member_bytes)
+                                db_updates.append((new_bundle_name, digest))
+                        with zipfile.ZipFile(temp_zip, mode="r") as check_zf:
+                            bad_member = check_zf.testzip()
+                            if bad_member is not None:
+                                raise RuntimeError(
+                                    f"ZIP integrity check failed for {new_bundle_name}: {bad_member}"
+                                )
+                        os.replace(temp_zip, new_bundle_path)
+                        new_files_to_cleanup.append(new_bundle_path)
+                    finally:
+                        if temp_zip.exists():
+                            temp_zip.unlink()
+
+                    new_sha256, _ = _sha256_and_md5(new_bundle_path)
+                    new_manifest = {
+                        "schema_version": "1.0",
+                        "generated_at": utcnow_iso_z(),
+                        "bundle": new_bundle_name,
+                        "bundle_sha256": new_sha256,
+                        "bundle_size_bytes": new_bundle_path.stat().st_size,
+                        "crl_count": len(chunk),
+                        "entries": chunk,
+                    }
+                    with atomic_write(new_manifest_path, "w", encoding="utf-8") as handle:
+                        json.dump(
+                            new_manifest, handle, indent=2, sort_keys=True, ensure_ascii=False
+                        )
+                        handle.write("\n")
+                    new_files_to_cleanup.append(new_manifest_path)
+                    new_manifests.append(new_manifest)
+                    part_num += 1
+
+            with data_manager._connect() as conn:
+                conn.executemany(
+                    "UPDATE crl_evidence SET archive_bundle = ? "
+                    "WHERE crl_sha256 = ? AND archive_uri IS NULL",
+                    db_updates,
+                )
+                conn.commit()
+        except Exception:
+            for created in new_files_to_cleanup:
+                created.unlink(missing_ok=True)
+            raise
+
+        bundle_path.unlink(missing_ok=True)
+        manifest_path.unlink(missing_ok=True)
+        logger.info(
+            "Repacked oversized pending bundle %s (%d CRLs, %d bytes uncompressed) into %d smaller parts",
+            bundle_name,
+            len(entries),
+            total_uncompressed,
+            len(new_manifests),
+        )
+        created_manifests.extend(new_manifests)
 
     return created_manifests
 
@@ -364,6 +535,7 @@ def _upload_file_to_ia(
     }
 
     last_error: Optional[Exception] = None
+    bad_content_failures = 0
     for attempt in range(attempts):
         _wait_for_ia_capacity(
             session,
@@ -379,17 +551,20 @@ def _upload_file_to_ia(
                 resp = session.put(url, data=payload, headers=headers, timeout=(30, 1800))
             if resp.status_code in (200, 201):
                 return download_url
+            sanitized_body = _sanitize_error_message(resp.text[:600], access_key, secret_key)
             if resp.status_code in (429, 500, 502, 503, 504):
                 retry_response = resp
+                last_error = RuntimeError(f"IA temporary HTTP {resp.status_code}: {sanitized_body}")
+            elif resp.status_code == 400 and "error checking archive file" in resp.text.lower():
+                bad_content_failures += 1
                 last_error = RuntimeError(
-                    f"IA temporary HTTP {resp.status_code}: "
-                    f"{_sanitize_error_message(resp.text[:200], access_key, secret_key)}"
+                    f"IA BadContent HTTP 400 ({bad_content_failures}/3): {sanitized_body}"
                 )
+                if bad_content_failures >= 3:
+                    raise last_error
+                retry_response = resp
             else:
-                raise RuntimeError(
-                    f"IA upload rejected HTTP {resp.status_code}: "
-                    f"{_sanitize_error_message(resp.text[:200], access_key, secret_key)}"
-                )
+                raise RuntimeError(f"IA upload rejected HTTP {resp.status_code}: {sanitized_body}")
         except requests.RequestException as exc:
             if _ia_file_already_uploaded(session, item_id, file_path.name, md5_hex):
                 logger.info(
@@ -613,7 +788,12 @@ def upload_staged_bundles_to_internet_archive(
     else:
         bundle_names = []
 
-    summary: Dict = {"uploaded_bundles": 0, "bundles": [], "dry_run": dry_run}
+    summary: Dict = {
+        "uploaded_bundles": 0,
+        "bundles": [],
+        "failed_bundles": [],
+        "dry_run": dry_run,
+    }
 
     def _flush_result() -> None:
         if not result_path:
@@ -655,10 +835,23 @@ def upload_staged_bundles_to_internet_archive(
                 )
                 continue
 
-            bundle_url = _upload_file_to_ia(
-                session, item_id, bundle_path, access_key=key, secret_key=secret
-            )
-            _upload_file_to_ia(session, item_id, manifest_path, access_key=key, secret_key=secret)
+            try:
+                bundle_url = _upload_file_to_ia(
+                    session, item_id, bundle_path, access_key=key, secret_key=secret
+                )
+                _upload_file_to_ia(
+                    session, item_id, manifest_path, access_key=key, secret_key=secret
+                )
+            except (RuntimeError, OSError, ValueError) as exc:
+                sanitized = _sanitize_error_message(str(exc), key, secret)
+                logger.error(
+                    "Failed uploading %s: %s; continuing with remaining bundles",
+                    bundle_name,
+                    sanitized,
+                )
+                summary["failed_bundles"].append({"bundle": bundle_name, "error": sanitized})
+                _flush_result()
+                continue
             summary["uploaded_bundles"] += 1
             summary["bundles"].append(
                 {
@@ -680,6 +873,13 @@ def upload_staged_bundles_to_internet_archive(
                 time.sleep(pause_between)
 
     _flush_result()
+    if summary["failed_bundles"]:
+        details = "; ".join(
+            f"{item['bundle']}: {item['error']}" for item in summary["failed_bundles"]
+        )
+        raise RuntimeError(
+            f"{len(summary['failed_bundles'])} bundle(s) failed to upload: {details}"
+        )
     return summary
 
 

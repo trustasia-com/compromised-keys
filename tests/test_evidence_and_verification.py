@@ -36,6 +36,7 @@ from compromised_keys.evidence_archive import (
     _wait_for_ia_capacity,
     pack_evidence_bundles,
     record_archived_bundles,
+    repack_oversized_pending_bundles,
     stage_pending_bundles_for_upload,
     upload_evidence_to_internet_archive,
     upload_staged_bundles_to_internet_archive,
@@ -1030,6 +1031,379 @@ def test_ia_relay_stage_upload_record_and_security_guards(monkeypatch, tmp_path)
         f"https://archive.org/download/test-relay-2026-12/evidence-2026-12-20-part01.zip/{digests[0][:2]}/{digests[0]}.crl",
         f"https://archive.org/download/test-relay-2026-12/evidence-2026-12-20-part02.zip/{digests[1][:2]}/{digests[1]}.crl",
     ]
+
+
+def test_repack_oversized_pending_bundles_lossless_and_safe(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    staging_dir = evidence_dir / "staging"
+    db_path = tmp_path / "test.db"
+    dm = DataManager(str(db_path))
+
+    # Build one 3-CRL oversized pending bundle + one already-archived bundle.
+    pending_digests = []
+    for idx in range(3):
+        payload = (f"big-crl-{idx}-" * 20).encode("ascii")
+        digest = hashlib.sha256(payload).hexdigest()
+        pending_digests.append(digest)
+        p = staging_dir / digest[:2] / f"{digest}.crl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+        with dm._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO crl_evidence (
+                    crl_sha256, url, issuer, aki, this_update, next_update, crl_number,
+                    ca_cert_sha256, verification_status, chain_trusted, fetched_at, size_bytes,
+                    key_compromise_count, new_records_count, backfilled_records_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    digest,
+                    f"https://example.test/b{idx}.crl",
+                    "CN=BigCA",
+                    "aa",
+                    "2026-12-20T00:00:00+00:00",
+                    "2026-12-27T00:00:00+00:00",
+                    str(idx),
+                    "bb",
+                    "verified_ccadb_ca",
+                    1,
+                    f"2026-12-20T00:0{idx}:00+00:00",
+                    len(payload),
+                    1,
+                    1,
+                    0,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO revoked_certs (
+                    serial_number, issuer, revocation_date, evidence_crl_sha256
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (f"2{idx}", "CN=BigCA", "2026-12-20T00:00:00+00:00", digest),
+            )
+            conn.commit()
+
+    # Pack initially with a huge cap so all 3 land in evidence-2026-12-20-part01.zip.
+    initial = pack_evidence_bundles(
+        dm,
+        str(evidence_dir),
+        date_label="2026-12-20",
+        max_bundle_bytes=10 * 1024 * 1024,
+        remove_staged=True,
+    )
+    assert len(initial) == 1
+    old_zip = evidence_dir / "bundles" / "evidence-2026-12-20-part01.zip"
+    old_manifest = evidence_dir / "bundles" / "evidence-2026-12-20-part01.manifest.json"
+    assert old_zip.is_file()
+
+    # Repack with a tight cap (250 bytes -> 3 separate parts).
+    repacked = repack_oversized_pending_bundles(dm, str(evidence_dir), max_bundle_bytes=250)
+    assert [m["bundle"] for m in repacked] == [
+        "evidence-2026-12-20-part02.zip",
+        "evidence-2026-12-20-part03.zip",
+        "evidence-2026-12-20-part04.zip",
+    ]
+    assert not old_zip.exists()
+    assert not old_manifest.exists()
+    for manifest in repacked:
+        zpath = evidence_dir / "bundles" / manifest["bundle"]
+        with zipfile.ZipFile(zpath, "r") as zf:
+            assert zf.testzip() is None
+            assert len(zf.namelist()) == 1
+
+    with sqlite3.connect(db_path) as conn:
+        mapping = dict(
+            conn.execute("SELECT crl_sha256, archive_bundle FROM crl_evidence").fetchall()
+        )
+    assert mapping == {
+        pending_digests[0]: "evidence-2026-12-20-part02.zip",
+        pending_digests[1]: "evidence-2026-12-20-part03.zip",
+        pending_digests[2]: "evidence-2026-12-20-part04.zip",
+    }
+
+    # Re-running repack is a no-op because each part now fits within max_bundle_bytes.
+    assert repack_oversized_pending_bundles(dm, str(evidence_dir), max_bundle_bytes=250) == []
+
+    # Same-date pack after repack gap (part01 deleted, part02..04 exist) must NOT overwrite part02.
+    extra_digests = []
+    for idx in range(2):
+        payload = (f"extra-crl-{idx}-" * 20).encode("ascii")
+        digest = hashlib.sha256(payload).hexdigest()
+        extra_digests.append(digest)
+        p = staging_dir / digest[:2] / f"{digest}.crl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+        with dm._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO crl_evidence (
+                    crl_sha256, url, issuer, aki, this_update, next_update, crl_number,
+                    ca_cert_sha256, verification_status, chain_trusted, fetched_at, size_bytes,
+                    key_compromise_count, new_records_count, backfilled_records_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    digest,
+                    f"https://example.test/e{idx}.crl",
+                    "CN=ExtraCA",
+                    "aa",
+                    "2026-12-20T00:00:00+00:00",
+                    "2026-12-27T00:00:00+00:00",
+                    f"1{idx}",
+                    "bb",
+                    "verified_ccadb_ca",
+                    1,
+                    f"2026-12-20T02:0{idx}:00+00:00",
+                    len(payload),
+                    1,
+                    1,
+                    0,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO revoked_certs (
+                    serial_number, issuer, revocation_date, evidence_crl_sha256
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (f"3{idx}", "CN=ExtraCA", "2026-12-20T00:00:00+00:00", digest),
+            )
+            conn.commit()
+    new_parts = pack_evidence_bundles(
+        dm, str(evidence_dir), date_label="2026-12-20", max_bundle_bytes=250, remove_staged=True
+    )
+    assert [m["bundle"] for m in new_parts] == [
+        "evidence-2026-12-20-part01.zip",
+        "evidence-2026-12-20-part05.zip",
+    ]
+    assert (evidence_dir / "bundles" / "evidence-2026-12-20-part02.zip").is_file()
+
+    # Already-archived oversized multi-entry bundle (archive_uri IS NOT NULL) must never be repacked.
+    arch_digests = []
+    for idx in range(2):
+        payload = (f"arch-crl-{idx}-" * 20).encode("ascii")
+        digest = hashlib.sha256(payload).hexdigest()
+        arch_digests.append(digest)
+        p = staging_dir / digest[:2] / f"{digest}.crl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+        with dm._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO crl_evidence (
+                    crl_sha256, url, issuer, aki, this_update, next_update, crl_number,
+                    ca_cert_sha256, verification_status, chain_trusted, fetched_at, size_bytes,
+                    key_compromise_count, new_records_count, backfilled_records_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    digest,
+                    f"https://example.test/a{idx}.crl",
+                    "CN=ArchCA",
+                    "aa",
+                    "2026-12-19T00:00:00+00:00",
+                    "2026-12-26T00:00:00+00:00",
+                    f"2{idx}",
+                    "bb",
+                    "verified_ccadb_ca",
+                    1,
+                    f"2026-12-19T00:0{idx}:00+00:00",
+                    len(payload),
+                    1,
+                    1,
+                    0,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO revoked_certs (
+                    serial_number, issuer, revocation_date, evidence_crl_sha256
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (f"4{idx}", "CN=ArchCA", "2026-12-19T00:00:00+00:00", digest),
+            )
+            conn.commit()
+    arch_bundle = pack_evidence_bundles(
+        dm,
+        str(evidence_dir),
+        date_label="2026-12-19",
+        max_bundle_bytes=10 * 1024 * 1024,
+        remove_staged=True,
+    )
+    assert len(arch_bundle) == 1
+    assert arch_bundle[0]["crl_count"] == 2
+    arch_zip = evidence_dir / "bundles" / arch_bundle[0]["bundle"]
+    with dm._connect() as conn:
+        conn.execute(
+            "UPDATE crl_evidence SET archive_uri = ? WHERE crl_sha256 = ?",
+            (f"https://archive.org/download/x/{arch_bundle[0]['bundle']}/m.crl", arch_digests[0]),
+        )
+        conn.commit()
+    assert repack_oversized_pending_bundles(dm, str(evidence_dir), max_bundle_bytes=10) == []
+    assert arch_zip.is_file()
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT archive_bundle FROM crl_evidence WHERE crl_sha256 IN (?, ?)",
+            (arch_digests[0], arch_digests[1]),
+        ).fetchall()
+    assert [r[0] for r in rows] == [arch_bundle[0]["bundle"], arch_bundle[0]["bundle"]]
+
+
+def test_ia_upload_retries_transient_badcontent_and_rejects_other_400(monkeypatch, tmp_path):
+    target = tmp_path / "bundle.zip"
+    target.write_bytes(b"zip-bytes")
+    monkeypatch.setattr("compromised_keys.evidence_archive.time.sleep", lambda _s: None)
+
+    class _Resp:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = {}
+
+        def json(self):
+            return self._payload
+
+    # 1. Transient BadContent (error checking archive file) succeeds on 3rd attempt.
+    outcomes = iter(
+        [
+            _Resp(
+                400,
+                text="<Error><Code>BadContent</Code><Resource>error checking archive file</Resource></Error>",
+            ),
+            _Resp(
+                400,
+                text="<Error><Code>BadContent</Code><Resource>error checking archive file</Resource></Error>",
+            ),
+            _Resp(200, text="ok"),
+        ]
+    )
+
+    class _Session:
+        def __init__(self, seq):
+            self._seq = seq
+
+        def get(self, _url, **_kwargs):
+            if "check_limit" in (_kwargs.get("params") or {}):
+                return _Resp(200, {"over_limit": 0})
+            return _Resp(200, {"result": []})
+
+        def put(self, _url, **_kwargs):
+            return next(self._seq)
+
+    assert (
+        _upload_file_to_ia(
+            _Session(outcomes),
+            "test-bucket",
+            target,
+            access_key="ak",
+            secret_key="sk",
+            max_attempts=5,
+            base_delay=1,
+            max_delay=5,
+        )
+        == "https://archive.org/download/test-bucket/bundle.zip"
+    )
+
+    # 2. Persistent BadContent stops after 3 failures.
+    persistent = iter(
+        [
+            _Resp(
+                400,
+                text="<Error><Code>BadContent</Code><Resource>error checking archive file</Resource></Error>",
+            )
+            for _ in range(5)
+        ]
+    )
+    with pytest.raises(RuntimeError, match=r"BadContent HTTP 400 \(3/3\)"):
+        _upload_file_to_ia(
+            _Session(persistent),
+            "test-bucket",
+            target,
+            access_key="ak",
+            secret_key="sk",
+            max_attempts=5,
+            base_delay=1,
+            max_delay=5,
+        )
+
+    # 3. Other HTTP 400 fails immediately without retrying.
+    calls = 0
+
+    class _Other400Session:
+        def get(self, _url, **_kwargs):
+            if "check_limit" in (_kwargs.get("params") or {}):
+                return _Resp(200, {"over_limit": 0})
+            return _Resp(200, {"result": []})
+
+        def put(self, _url, **_kwargs):
+            nonlocal calls
+            calls += 1
+            return _Resp(400, text="<Error><Code>InvalidRequest</Code></Error>")
+
+    with pytest.raises(RuntimeError, match="rejected HTTP 400"):
+        _upload_file_to_ia(
+            _Other400Session(),
+            "test-bucket",
+            target,
+            access_key="ak",
+            secret_key="sk",
+            max_attempts=5,
+            base_delay=1,
+            max_delay=5,
+        )
+    assert calls == 1
+
+
+def test_upload_staged_bundles_continues_past_single_bundle_failure(monkeypatch, tmp_path):
+    relay_dir = tmp_path / "relay"
+    relay_dir.mkdir()
+    result_file = tmp_path / "archived_results.json"
+
+    for part in (1, 2, 3):
+        name = f"evidence-2026-12-22-part0{part}.zip"
+        mname = name.replace(".zip", ".manifest.json")
+        zpath = relay_dir / name
+        zpath.write_bytes(f"zip-{part}".encode("ascii"))
+        digest = hashlib.sha256(zpath.read_bytes()).hexdigest()
+        (relay_dir / mname).write_text(
+            json.dumps(
+                {
+                    "bundle": name,
+                    "bundle_sha256": digest,
+                    "crl_count": 1,
+                    "entries": [
+                        {"crl_sha256": digest, "member_path": f"{digest[:2]}/{digest}.crl"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _fake_upload(_session, item_id, file_path, **_kw):
+        if file_path.name.startswith("evidence-2026-12-22-part01"):
+            raise RuntimeError("BadContent on part01")
+        return f"https://archive.org/download/{item_id}/{file_path.name}"
+
+    monkeypatch.setattr("compromised_keys.evidence_archive._upload_file_to_ia", _fake_upload)
+    with pytest.raises(RuntimeError, match="1 bundle\\(s\\) failed to upload"):
+        upload_staged_bundles_to_internet_archive(
+            str(relay_dir),
+            item_prefix="test-cont",
+            access_key="ak",
+            secret_key="sk",
+            result_path=str(result_file),
+            inter_bundle_delay=0,
+        )
+    saved = json.loads(result_file.read_text(encoding="utf-8"))
+    assert saved["uploaded_bundles"] == 2
+    assert [b["bundle"] for b in saved["bundles"]] == [
+        "evidence-2026-12-22-part02.zip",
+        "evidence-2026-12-22-part03.zip",
+    ]
+    assert [b["bundle"] for b in saved["failed_bundles"]] == ["evidence-2026-12-22-part01.zip"]
 
 
 def test_ed25519_fingerprint_binary_hash_lookup_and_cli_check(tmp_path, capsys):
